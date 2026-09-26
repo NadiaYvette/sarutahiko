@@ -1,4 +1,4 @@
-cabal-version:      3.14
+cabal-version: 3.0
 name:               sarutahiko-jsonrpc
 version:            0.1.0.0
 synopsis:           Spec-conformant row-directed JSON-RPC 2.0 engine
@@ -9,7 +9,7 @@ category:           Network, Protocol
 build-type:         Simple
 
 common commons
-    default-language: GHC2024
+    default-language: GHC2021
     ghc-options:
         -Wall
         -Wcompat

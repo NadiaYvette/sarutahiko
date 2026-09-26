@@ -1,4 +1,4 @@
-cabal-version:      3.14
+cabal-version: 3.0
 name:               spike-handlers-as-records
 version:            0.1.0.0
 synopsis:           Empirical spike: Handlers-as-Records dynamic dispatch overhead
@@ -6,7 +6,7 @@ license:            BSD-3-Clause
 build-type:         Simple
 
 common commons
-    default-language: GHC2024
+    default-language: GHC2021
     ghc-options:
         -Wall
         -Wcompat

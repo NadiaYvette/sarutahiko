@@ -1,4 +1,4 @@
-cabal-version:      3.14
+cabal-version: 3.0
 name:               sarutahiko-effect-testkit
 version:            0.1.0.0
 synopsis:           Dual-interpreter parity testkit and equational laws
@@ -10,7 +10,7 @@ category:           Testing
 build-type:         Simple
 
 common commons
-    default-language: GHC2024
+    default-language: GHC2021
     ghc-options:
         -Wall
         -Wcompat
