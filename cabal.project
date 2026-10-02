@@ -15,6 +15,11 @@ packages:
     packages/sarutahiko-mcp
 
 optional-packages:
+    packages/yamaarashi
+    packages/yamaarashi-flow
+    packages/yamaarashi-conduit
+    packages/yamaarashi-streamly
+    packages/sarutahiko-effect-signatures
     ../large-records-interfaces/large-anon
     ../large-records-interfaces/large-generics
     ../large-records-interfaces/large-records

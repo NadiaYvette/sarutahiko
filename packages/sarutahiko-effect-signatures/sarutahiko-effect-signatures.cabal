@@ -1,41 +1,15 @@
-cabal-version:      3.14
-name:               sarutahiko-effect-signatures
-version:            0.1.0.0
-synopsis:           Neutral effect GADTs and canonical Stepper
-license:            BSD-3-Clause
-license-file:       LICENSE
-author:             Nadia Yvette Chambers
-maintainer:         nadia.yvette.chambers@ik.me
-category:           Control, Effects
-build-type:         Simple
-
-common commons
-    default-language: GHC2024
-    ghc-options:
-        -Wall
-        -Wcompat
-        -Widentities
-        -Wincomplete-record-updates
-        -Wincomplete-uni-patterns
-        -Wmissing-home-modules
-        -Wpartial-fields
-        -Wredundant-constraints
+name: sarutahiko-effect-signatures
+version: 0.1.0.0
+synopsis: sarutahiko-effect-signatures package
+license: MIT
+author: Nadia Chambers
+maintainer: nadia@example.com
+category: Data
+build-type: Simple
+cabal-version: >=1.10
 
 library
-    import:           commons
-    exposed-modules:
-        Sarutahiko.Effect.Signatures
-        Sarutahiko.Effect.Stepper
-        Sarutahiko.Effect.Resource
-        Sarutahiko.Effect.Clock
-        Sarutahiko.Effect.Process
-        Sarutahiko.Effect.Log
-    build-depends:
-        base >= 4.20 && < 5,
-        bytestring >= 0.12,
-        text >= 2.1,
-        time >= 1.12,
-        sarutahiko-fields >= 0.1,
-        sarutahiko-records >= 0.1,
-        large-anon
-    hs-source-dirs:   src
+  exposed-modules: Sarutahiko.Effect.Signatures
+  hs-source-dirs: src
+default-language: Haskell2010
+  build-depends: base >=4.14 && <5
