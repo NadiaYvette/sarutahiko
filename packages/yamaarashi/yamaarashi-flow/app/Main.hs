@@ -777,6 +777,10 @@ runTaskPacket cliAllowMetered path = do
         when hasDistNewstyle $ do
           _ <- runProcess (proc "ln" ["-s", repoRoot </> "dist-newstyle", worktreeDir </> "dist-newstyle"])
           putStrLn "=== [yamaarashi-exec] Shared dist-newstyle into isolated worktree ==="
+        hasDonors <- doesDirectoryExist (repoRoot </> "donors")
+        when hasDonors $ do
+          _ <- runProcess (proc "ln" ["-s", repoRoot </> "donors", worktreeDir </> "donors"])
+          putStrLn "=== [yamaarashi-exec] Shared donors into isolated worktree ==="
         hasOkToml <- doesFileExist (repoRoot </> "ok.toml")
         when hasOkToml $ do
           copyFile (repoRoot </> "ok.toml") (worktreeDir </> "ok.toml")
@@ -809,6 +813,7 @@ runTaskPacket cliAllowMetered path = do
         _ <- runProcess (proc "rm" ["-f", wtDir </> "ok.toml"])
         _ <- runProcess (proc "rm" ["-rf", wtDir </> ".contextful"])
         _ <- runProcess (proc "rm" ["-f", wtDir </> "dist-newstyle"])
+        _ <- runProcess (proc "rm" ["-f", wtDir </> "donors"])
         _ <- runProcess (proc "rm" ["-rf", wtDir </> "seeds"])
         _ <- runProcess (setWorkingDir repoRoot (proc "git" ["worktree", "remove", "--force", wtDir]))
         when shouldMergeBack $ do
