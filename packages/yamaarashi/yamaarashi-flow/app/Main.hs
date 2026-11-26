@@ -977,11 +977,15 @@ executeTaskStep wtDir packet dbPath mRepairPrompt attempt = do
         "yaegi" ->
           if goExists
             then runYaegiStep (packetAllowMetered packet) wtDir customGoScript
-            else pure (Left $ "Explicit yaegi executor requested, but script missing: " <> T.pack customGoScript)
+            else if shExists
+              then runScriptStep (packetAllowMetered packet) wtDir customShScript
+              else pure (Left $ "Explicit yaegi executor requested, but script missing: " <> T.pack customGoScript)
         "go" ->
           if goExists
             then runYaegiStep (packetAllowMetered packet) wtDir customGoScript
-            else pure (Left $ "Explicit go executor requested, but script missing: " <> T.pack customGoScript)
+            else if shExists
+              then runScriptStep (packetAllowMetered packet) wtDir customShScript
+              else pure (Left $ "Explicit go executor requested, but script missing: " <> T.pack customGoScript)
         "sarutahiko" ->
           runSarutahikoStep wtDir packet dbPath mRepairPrompt attempt
         "utai" ->
