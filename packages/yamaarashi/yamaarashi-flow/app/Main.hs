@@ -1742,8 +1742,9 @@ runVerificationGate wtDir packet = do
             else do
               let checkPkgs [] = pure (Right ())
                   checkPkgs (p:ps) = do
-                    putStrLn $ "  [Gate] Building package: " ++ T.unpack p
-                    r <- runGateCmd wtDir gateSec "cabal" ["v2-build", T.unpack p]
+                    let target = if p == "frankenstein" then "lib:frankenstein" else T.unpack p
+                    putStrLn $ "  [Gate] Building package: " ++ target
+                    r <- runGateCmd wtDir gateSec "cabal" ["v2-build", target]
                     case r of
                       Left err -> pure (Left err)
                       Right () -> checkPkgs ps
