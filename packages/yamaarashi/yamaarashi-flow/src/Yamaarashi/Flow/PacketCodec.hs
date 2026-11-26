@@ -62,6 +62,10 @@ data TaskPacket = TaskPacket
   , packetRawYaml           :: !Text
   , packetGitStrategy       :: !(Maybe GitStrategy)
   , packetEphemeralPaths    :: ![FilePath]
+  , packetSchemaVersion     :: !(Maybe Text)
+  , packetFilePath          :: !(Maybe FilePath)
+  , packetAttachments       :: ![(FilePath, Text, Bool)]
+  , packetVerificationCmds  :: ![Text]
   } deriving (Show, Eq)
 
 -- | Check whether a file is a .gpatch bundle.
@@ -114,6 +118,10 @@ decodePacketResilient path
                 , packetRawYaml           = "id: \"" <> pId <> "\"\ngpatch: \"" <> T.pack path <> "\"\n"
                 , packetGitStrategy       = Nothing
                 , packetEphemeralPaths    = []
+                , packetSchemaVersion     = Nothing
+                , packetFilePath          = Just path
+                , packetAttachments       = []
+                , packetVerificationCmds  = []
                 }
           pure (packet, Just path)
   | otherwise = do
@@ -122,8 +130,15 @@ decodePacketResilient path
         then do
           eVal <- try (Dhall.JSON.codeToValue Dhall.JSON.defaultConversion Dhall.JSON.ForbidWithinJSON Dhall.Import.RejectRemoteImports (Just path) content) :: IO (Either SomeException Aeson.Value)
           case eVal of
-            Right (Aeson.Object obj) -> do
-              let baseId = T.pack (takeBaseName path)
+            Right (Aeson.Object rawObj) -> do
+              let obj = case KM.lookup "v3" rawObj of
+                          Just (Aeson.Object v3) -> v3
+                          _ -> case KM.lookup "v2" rawObj of
+                            Just (Aeson.Object v2) -> v2
+                            _ -> case KM.lookup "v1" rawObj of
+                              Just (Aeson.Object v1) -> v1
+                              _ -> rawObj
+                  baseId = T.pack (takeBaseName path)
                   extractTxt k = case KM.lookup k obj of
                     Just (Aeson.String s) -> s
                     _                     -> ""
@@ -187,6 +202,30 @@ decodePacketResilient path
                           mb = extractBool "mergeBack" False
                       in if not (T.null tgt) then Just (TopicBranch tgt base mb) else Nothing
                   pEphemeralPaths = map T.unpack (extractListKey "ephemeralPaths" ++ extractListKey "ephemeral_paths")
+                  pSchemaVer = case KM.lookup "schemaVersion" obj of
+                    Just (Aeson.String s) -> Just s
+                    _                     -> Nothing
+                  pVerifyCmds = extractListKey "verificationCmds"
+                  pAttachments = case KM.lookup "attachments" obj of
+                    Just (Aeson.Array arr) ->
+                      [ (T.unpack relPath, payload, ow)
+                      | att <- concatMap (\case { Aeson.Object x -> [x]; _ -> [] }) arr
+                      , let (relPath, ow) = case KM.lookup "mountMode" att of
+                              Just (Aeson.Object mm) ->
+                                let rp = case KM.lookup "targetRelPath" mm of
+                                      Just (Aeson.String s) -> s
+                                      _                     -> ""
+                                    o = case KM.lookup "overwrite" mm of
+                                      Just (Aeson.Bool b) -> b
+                                      _                   -> True
+                                in (rp, o)
+                              _ -> ("", True)
+                      , let payload = case KM.lookup "verbatimPayload" att of
+                              Just (Aeson.String p) -> p
+                              _                     -> ""
+                      , not (T.null relPath)
+                      ]
+                    _ -> []
                   pkt = TaskPacket
                     { packetId                = pId
                     , packetTitle             = pTitle
@@ -204,6 +243,10 @@ decodePacketResilient path
                     , packetRawYaml           = rawYaml
                     , packetGitStrategy       = pGitStrat
                     , packetEphemeralPaths    = pEphemeralPaths
+                    , packetSchemaVersion     = pSchemaVer
+                    , packetFilePath          = Just path
+                    , packetAttachments       = pAttachments
+                    , packetVerificationCmds  = pVerifyCmds
                     }
               pure (pkt, Nothing)
             _ -> fallbackYaml path content
@@ -212,7 +255,8 @@ decodePacketResilient path
     fallbackYaml p cnt = do
       let baseId = T.pack (takeBaseName p)
           gpatchRef = findGpatchRef cnt
-      pure (parseBasicYaml baseId cnt, gpatchRef)
+          pkt = (parseBasicYaml baseId cnt) { packetFilePath = Just p }
+      pure (pkt, gpatchRef)
 
 findGpatchRef :: Text -> Maybe FilePath
 findGpatchRef txt =
@@ -270,4 +314,8 @@ parseBasicYaml fallbackId txt =
     , packetRawYaml           = txt
     , packetGitStrategy       = Nothing
     , packetEphemeralPaths    = []
+    , packetSchemaVersion     = Nothing
+    , packetFilePath          = Nothing
+    , packetAttachments       = []
+    , packetVerificationCmds  = []
     }

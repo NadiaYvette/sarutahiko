@@ -10,7 +10,7 @@ import Control.Monad (filterM, forM, forM_, when)
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BSL
 import Data.Int (Int64)
-import Data.List (isPrefixOf, sortBy)
+import Data.List (isPrefixOf, isSuffixOf, sortBy)
 import qualified Data.Map.Strict as Map
 import Data.Ord (comparing)
 import Data.Text (Text)
@@ -651,6 +651,18 @@ runAutoHeal wtDir errOutput = do
 -- | Mount verbatim code seeds directly into the isolated worktree directory.
 mountSeedFiles :: FilePath -> TaskPacket -> IO ()
 mountSeedFiles wtDir packet = do
+  -- Mount any structured verbatim attachments embedded in packet
+  forM_ (packetAttachments packet) $ \(relPath, payload, overwrite) -> do
+    let fullDest = wtDir </> relPath
+    exists <- doesFileExist fullDest
+    when (not exists || overwrite) $ do
+      createDirectoryIfMissing True (takeDirectory fullDest)
+      TIO.writeFile fullDest payload
+      when ("bin/" `isPrefixOf` relPath || ".sh" `isSuffixOf` relPath) $ do
+        _ <- runProcess (proc "chmod" ["+x", fullDest])
+        pure ()
+      putStrLn $ "=== [yamaarashi-exec] Mounted attachment to " ++ relPath ++ " ==="
+
   let explicitSeeds = packetSeedFiles packet
       tId = T.unpack (packetId packet)
   if not (null explicitSeeds)
@@ -1718,7 +1730,8 @@ runVerificationGate wtDir packet = do
         then pure (Left "Verification gate failed: No files were modified or created by the worker.")
         else do
           let pkgs = packetPackages packet
-          pkgRes <- if null pkgs
+              vCmds = packetVerificationCmds packet
+          pkgRes <- if null pkgs && null vCmds
             then do
               putStrLn "  [Gate] Running general cabal v2-build all..."
               runGateCmd wtDir gateSec "cabal" ["v2-build", "all"]
@@ -1735,26 +1748,58 @@ runVerificationGate wtDir packet = do
           case pkgRes of
             Left err -> pure (Left err)
             Right () -> do
-              let verifyGoScript = wtDir </> "scripts/tasks" </> T.unpack tId ++ "-verify.go"
-                  verifyScript = wtDir </> "scripts/tasks" </> T.unpack tId ++ "-verify.sh"
-              hasVerifyGo <- doesFileExist verifyGoScript
-              hasVerify <- doesFileExist verifyScript
-              if hasVerifyGo
-                then do
-                  putStrLn $ "  [Gate] Running Go verification script: " ++ verifyGoScript
-                  mGo <- findExecutable "go"
-                  case mGo of
-                    Just goBin -> runGateCmd wtDir gateSec goBin ["run", verifyGoScript]
-                    Nothing -> do
-                      mYaegi <- findExecutable "yaegi"
-                      case mYaegi of
-                        Just yaegiBin -> runGateCmd wtDir gateSec yaegiBin ["run", verifyGoScript]
-                        Nothing -> pure (Left "Go verification script present, but neither 'go' nor 'yaegi' was found in PATH.")
-                else if hasVerify
-                  then do
-                    putStrLn $ "  [Gate] Running verification script: " ++ verifyScript
-                    runGateCmd wtDir gateSec "sh" [verifyScript]
-                  else pure (Right ())
+              vCmdsRes <- if null vCmds
+                then pure (Right ())
+                else do
+                  let runCmds [] = pure (Right ())
+                      runCmds (cmd:rest) = do
+                        putStrLn $ "  [Gate Command] Running: " ++ T.unpack cmd
+                        r <- runGateCmd wtDir gateSec "sh" ["-c", T.unpack cmd]
+                        case r of
+                          Left err -> pure (Left err)
+                          Right () -> runCmds rest
+                  runCmds vCmds
+
+              case vCmdsRes of
+                Left err -> pure (Left err)
+                Right () -> do
+                  let verifyGoScript = wtDir </> "scripts/tasks" </> T.unpack tId ++ "-verify.go"
+                      verifyScript = wtDir </> "scripts/tasks" </> T.unpack tId ++ "-verify.sh"
+                  hasVerifyGo <- doesFileExist verifyGoScript
+                  hasVerify <- doesFileExist verifyScript
+                  scriptRes <- if hasVerifyGo
+                    then do
+                      putStrLn $ "  [Gate] Running Go verification script: " ++ verifyGoScript
+                      mGo <- findExecutable "go"
+                      case mGo of
+                        Just goBin -> runGateCmd wtDir gateSec goBin ["run", verifyGoScript]
+                        Nothing -> do
+                          mYaegi <- findExecutable "yaegi"
+                          case mYaegi of
+                            Just yaegiBin -> runGateCmd wtDir gateSec yaegiBin ["run", verifyGoScript]
+                            Nothing -> pure (Left "Go verification script present, but neither 'go' nor 'yaegi' was found in PATH.")
+                    else if hasVerify
+                      then do
+                        putStrLn $ "  [Gate] Running verification script: " ++ verifyScript
+                        runGateCmd wtDir gateSec "sh" [verifyScript]
+                      else pure (Right ())
+
+                  case scriptRes of
+                    Left err -> pure (Left err)
+                    Right () -> do
+                      case (packetSchemaVersion packet, packetFilePath packet) of
+                        (Just "3.0.0", Just pPath) -> do
+                          putStrLn "  [Gate] Enforcing Schema V3 contracts via yamaarashi-v3-gate..."
+                          mV3Gate <- findExecutable "yamaarashi-v3-gate"
+                          case mV3Gate of
+                            Just v3Bin -> do
+                              let mGitStrat = packetGitStrategy packet
+                                  baseRefStr = case mGitStrat of
+                                    Just (TopicBranch _ b _) -> T.unpack b
+                                    _ -> "master"
+                              runGateCmd wtDir gateSec v3Bin ["-packet", pPath, "-workdir", wtDir, "-base-ref", baseRefStr]
+                            Nothing -> pure (Right ())
+                        _ -> pure (Right ())
 
 -- | Execute a verification command and capture its output on failure with a hard 180s timeout.
 runGateCmd :: FilePath -> Int -> String -> [String] -> IO (Either Text ())
