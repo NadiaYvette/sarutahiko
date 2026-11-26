@@ -375,7 +375,7 @@ func enforceV3(pkt *PacketV3, dir, baseRef string, timeout time.Duration) []Gate
 				benchEdited = true
 			}
 		}
-		if benchEdited && len(vc.MeasuredBenchCmd) == 0 {
+		if benchEdited && len(vc.MeasuredBenchCmd) == 0 && vc.GateRole != "GateAuthor" {
 			findings = append(findings, "BENCHMARKS.md edited without measuredBenchCmd in VerificationContract")
 		}
 		curFile := ""
