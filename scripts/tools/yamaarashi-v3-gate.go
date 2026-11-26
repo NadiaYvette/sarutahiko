@@ -539,7 +539,148 @@ afterRepoVerify:
 		}
 	}
 
+	// 6. Sosa Mutation Adroitness Gate (GETTIER_PASS_REJECT)
+	if vc.MutationSampleCount > 0 {
+		out = append(out, runMutationAdroitness(pkt, dir, timeout))
+	}
+
 	return out
+}
+
+type LineMutant struct {
+	RelPath string
+	LineIdx int
+	OldText string
+	NewText string
+}
+
+func generateLineMutants(dir string, files []string, maxCount int) []LineMutant {
+	var mutants []LineMutant
+	for _, rel := range files {
+		lower := strings.ToLower(rel)
+		if strings.Contains(lower, "test") || strings.Contains(lower, "fixture") || strings.HasSuffix(lower, "_test.go") {
+			continue
+		}
+		full := filepath.Join(dir, rel)
+		data, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		lines := strings.Split(string(data), "\n")
+		for i, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "--") || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			var mutated string
+			if strings.Contains(line, "==") {
+				mutated = strings.Replace(line, "==", "/=", 1)
+			} else if strings.Contains(line, "/=") {
+				mutated = strings.Replace(line, "/=", "==", 1)
+			} else if strings.Contains(line, "<=") {
+				mutated = strings.Replace(line, "<=", ">", 1)
+			} else if strings.Contains(line, ">") && !strings.Contains(line, "->") && !strings.Contains(line, "=>") {
+				mutated = strings.Replace(line, ">", "<=", 1)
+			} else if strings.Contains(line, "True") {
+				mutated = strings.Replace(line, "True", "False", 1)
+			} else if strings.Contains(line, "False") {
+				mutated = strings.Replace(line, "False", "True", 1)
+			} else if strings.Contains(line, "true") {
+				mutated = strings.Replace(line, "true", "false", 1)
+			} else if strings.Contains(line, "false") {
+				mutated = strings.Replace(line, "false", "true", 1)
+			} else if strings.Contains(line, "&&") {
+				mutated = strings.Replace(line, "&&", "||", 1)
+			} else if strings.Contains(line, "||") {
+				mutated = strings.Replace(line, "||", "&&", 1)
+			} else if strings.Contains(line, "Right ") {
+				mutated = strings.Replace(line, "Right ", "Left \"mutant\" -- ", 1)
+			}
+			if mutated != "" && mutated != line {
+				mutants = append(mutants, LineMutant{
+					RelPath: rel,
+					LineIdx: i,
+					OldText: line,
+					NewText: mutated,
+				})
+				if len(mutants) >= maxCount {
+					return mutants
+				}
+			}
+		}
+	}
+	return mutants
+}
+
+func runMutationAdroitnessWithMutants(pkt *PacketV3, dir string, mutants []LineMutant, timeout time.Duration) GateVerdict {
+	if len(mutants) == 0 {
+		return GateVerdict{
+			Gate:   "sosa-mutation-adroitness",
+			Status: "FAIL",
+			Code:   "GETTIER_PASS_REJECT",
+			Detail: "0 mutants generated on touched files",
+		}
+	}
+
+	killed := 0
+	total := len(mutants)
+
+	for _, m := range mutants {
+		full := filepath.Join(dir, m.RelPath)
+		data, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		lines := strings.Split(string(data), "\n")
+		if m.LineIdx >= len(lines) {
+			continue
+		}
+		origLine := lines[m.LineIdx]
+		lines[m.LineIdx] = m.NewText
+		_ = os.WriteFile(full, []byte(strings.Join(lines, "\n")), 0644)
+
+		var rc int
+		if strings.ContainsAny(pkt.Verification.RequiredRepoVerify, "&|;><") {
+			_, rc, _ = runPgid(dir, timeout, "sh", "-c", pkt.Verification.RequiredRepoVerify)
+		} else {
+			fields := strings.Fields(pkt.Verification.RequiredRepoVerify)
+			if len(fields) > 0 {
+				_, rc, _ = runPgid(dir, timeout, fields[0], fields[1:]...)
+			}
+		}
+
+		lines[m.LineIdx] = origLine
+		_ = os.WriteFile(full, []byte(strings.Join(lines, "\n")), 0644)
+
+		if rc != 0 {
+			killed++
+		}
+	}
+
+	ratio := float64(killed) / float64(total)
+	if ratio < 0.75 {
+		return GateVerdict{
+			Gate:   "sosa-mutation-adroitness",
+			Status: "FAIL",
+			Code:   "GETTIER_PASS_REJECT",
+			Detail: fmt.Sprintf("kill ratio %.2f (%d/%d) < 0.75 threshold", ratio, killed, total),
+		}
+	}
+
+	return GateVerdict{
+		Gate:   "sosa-mutation-adroitness",
+		Status: "PASS",
+		Detail: fmt.Sprintf("kill ratio %.2f (%d/%d) >= 0.75 [AdroitEmpirical]", ratio, killed, total),
+	}
+}
+
+func runMutationAdroitness(pkt *PacketV3, dir string, timeout time.Duration) GateVerdict {
+	touched, _, err := getTouched(dir, "HEAD~1")
+	if err != nil || len(touched) == 0 {
+		touched, _, _ = getTouched(dir, "HEAD")
+	}
+	mutants := generateLineMutants(dir, touched, pkt.Verification.MutationSampleCount)
+	return runMutationAdroitnessWithMutants(pkt, dir, mutants, timeout)
 }
 
 func locateTix(dir string) (string, string, error) {
