@@ -1857,6 +1857,7 @@ createGitCommit wtDir packet actualExecutor = do
   _ <- runProcess (proc "rm" ["-f", wtDir </> "ok.toml"])
   _ <- runProcess (proc "rm" ["-rf", wtDir </> ".contextful"])
   _ <- runProcess (proc "rm" ["-rf", wtDir </> "dist-newstyle"])
+  _ <- runProcess (proc "rm" ["-rf", wtDir </> "donors"])
 
   runProcess_ (setWorkingDir wtDir (proc "git" ["add", "-A"]))
 
