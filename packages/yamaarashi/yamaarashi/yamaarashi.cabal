@@ -35,6 +35,7 @@ library
         Yamaarashi.Context.BlastShield
         Yamaarashi.Context.TailExcision
         Yamaarashi.Sandbox.Airgap
+        Yamaarashi.Sandbox.Bwrap
         Yamaarashi.Executor.DeterministicSplicer
         Yamaarashi.Daemon.PowerAndWAL
         Yamaarashi.Daemon.Store

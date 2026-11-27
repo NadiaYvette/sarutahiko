@@ -32,6 +32,7 @@ import qualified System.Directory as Directory
 import System.Exit (ExitCode (..))
 import qualified System.Process as Process
 import qualified Yamaarashi.Sandbox.Airgap as Airgap
+import qualified Yamaarashi.Sandbox.Bwrap as Bwrap
 import qualified Data.Text.IO as TIO
 import qualified System.CPUTime as CPUTime
 import System.FilePath ((</>))
@@ -135,6 +136,11 @@ tests = testGroup "Yamaarashi Suite"
       [ testProperty "creates isolated home and masks credential paths" prop_airgap_isolated_home
       , testProperty "scrubs API keys, secrets, and cloud variables from environment" prop_airgap_scrubbed_env
       , testProperty "executes subprocess reactively in isolated sandbox" prop_airgap_run_isolated
+      ]
+  , testGroup "Yamaarashi.Sandbox.Bwrap"
+      [ testProperty "pure argument builders for bwrap and systemd-run scope" prop_bwrap_pure_arg_builders
+      , testProperty "decideAdmission respects battery, governor pause, and MPL cap" prop_bwrap_admission_decision
+      , testProperty "live bubblewrap cage enforces read-only filesystem on host writes" prop_bwrap_live_cage_isolation
       ]
   , testGroup "Yamaarashi.Executor.DeterministicSplicer"
       [ testProperty "mountPrestageSeeds writes files to target relative paths" prop_splicer_mount
@@ -1407,4 +1413,92 @@ prop_lease_passive_rollover_and_systemd = property $ do
       assert ("--user" `elem` args)
       assert ("--once" `elem` args)
     _ -> failure
+
+---------------------------------------------------------------------------------
+-- Bubblewrap Cage & Governor Properties (TP-YAMA-Q02-003)
+---------------------------------------------------------------------------------
+
+prop_bwrap_pure_arg_builders :: Property
+prop_bwrap_pure_arg_builders = property $ do
+  let cfg = (Bwrap.defaultBwrapConfig "/tmp/wt")
+        { Bwrap.bwAllowedCpus = Just "0-3"
+        }
+      bwrapArgs = Bwrap.buildBwrapArgs cfg "/tmp/wt" ["echo", "sandbox"]
+  assert ("--ro-bind" `elem` bwrapArgs)
+  assert ("--die-with-parent" `elem` bwrapArgs)
+  assert ("--unshare-net" `elem` bwrapArgs)
+  assert ("--chdir" `elem` bwrapArgs)
+  assert ("--setenv" `elem` bwrapArgs)
+  last bwrapArgs === "sandbox"
+
+  let scopeArgs = Bwrap.buildSystemdScopeArgs (cfg { Bwrap.bwUseSystemdSlice = True }) "/tmp/wt" ["echo", "sandbox"]
+  assert ("--user" `elem` scopeArgs)
+  assert ("--scope" `elem` scopeArgs)
+  assert ("--slice=builds.slice" `elem` scopeArgs)
+  assert ("-p" `elem` scopeArgs)
+  assert ("AllowedCPUs=0-3" `elem` scopeArgs)
+  assert ("bwrap" `elem` scopeArgs)
+
+prop_bwrap_admission_decision :: Property
+prop_bwrap_admission_decision = property $ do
+  let snap = Bwrap.ResourceSnapshot 4 False "" 16000000 0 0.1 0.0 "0-7"
+      batCrit = PowerWAL.BatteryState 5 PowerWAL.BatteryDischarging "/sys/class/power_supply/BAT0"
+      batLow  = PowerWAL.BatteryState 12 PowerWAL.BatteryDischarging "/sys/class/power_supply/BAT0"
+      batOk   = PowerWAL.BatteryState 80 PowerWAL.BatteryCharging "/sys/class/power_supply/BAT0"
+
+  -- 1. Battery hard checkpoint
+  case Bwrap.decideAdmission 8 batCrit snap 0 of
+    Bwrap.HardCheckpoint _ -> assert True
+    _                      -> failure
+
+  -- 2. Battery soft throttle
+  case Bwrap.decideAdmission 8 batLow snap 0 of
+    Bwrap.DeferSpawn _ -> assert True
+    _                  -> failure
+
+  -- 3. Governor pause on PSI / Swap
+  let snapPause = snap { Bwrap.rsPauseSpawning = True, Bwrap.rsPauseReason = "High PSI pressure" }
+  case Bwrap.decideAdmission 8 batOk snapPause 0 of
+    Bwrap.DeferSpawn msg -> assert ("Governor pause" `T.isPrefixOf` msg)
+    _                    -> failure
+
+  -- 4. User cap limits MPL
+  case Bwrap.decideAdmission 2 batOk snap 0 of
+    Bwrap.AdmitSlot effMpl cpus _ -> do
+      effMpl === 2
+      cpus === "0-7"
+    _ -> failure
+
+  -- 5. Active workers saturation
+  case Bwrap.decideAdmission 2 batOk snap 2 of
+    Bwrap.DeferSpawn msg -> assert ("Active workers" `T.isPrefixOf` msg)
+    _                    -> failure
+
+prop_bwrap_live_cage_isolation :: Property
+prop_bwrap_live_cage_isolation = property $ do
+  tmpRoot <- evalIO Directory.getTemporaryDirectory
+  t <- evalIO CPUTime.getCPUTime
+  let wtDir = tmpRoot </> ("bwrap-live-test-" ++ show t)
+      tmpDir = wtDir </> "tmp"
+  evalIO $ Directory.createDirectoryIfMissing True wtDir
+  evalIO $ Directory.createDirectoryIfMissing True tmpDir
+
+  let cfg = (Bwrap.defaultBwrapConfig wtDir)
+        { Bwrap.bwTmpDir = tmpDir
+        }
+
+  -- 1. Write inside worktree succeeds
+  (rc1, _out1, _err1) <- evalIO $ Bwrap.runInBwrapCage cfg wtDir ["sh", "-c", "echo 'caged write' > caged.txt"]
+  rc1 === ExitSuccess
+  cagedExists <- evalIO $ Directory.doesFileExist (wtDir </> "caged.txt")
+  cagedExists === True
+
+  -- 2. Write to host real $HOME fails closed with read-only error
+  realHome <- evalIO Directory.getHomeDirectory
+  (rc2, _out2, err2) <- evalIO $ Bwrap.runInBwrapCage cfg wtDir ["sh", "-c", "LC_ALL=C touch " ++ realHome ++ "/.yamaarashi-escape-probe"]
+  case rc2 of
+    ExitFailure _ -> do
+      assert (T.isInfixOf "Read-only file system" err2 || T.isInfixOf "nur lesbar" err2 || T.isInfixOf "Permission denied" err2)
+    ExitSuccess -> failure
+
 
