@@ -38,10 +38,7 @@ module Yamaarashi.Synthesis.SmirkGate
   , benchMain
   ) where
 
-import Control.Monad.IO.Class (MonadIO (..))
-import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -50,8 +47,7 @@ import GHC.Generics (Generic)
 import System.CPUTime (getCPUTime)
 
 import Gargamelle.Core.Institution.Liquid
-  ( BinOp (..)
-  , LiquidPred (..)
+  ( LiquidPred (..)
   , LiquidSig (..)
   , LiquidSort (..)
   , MeasureDecl (..)

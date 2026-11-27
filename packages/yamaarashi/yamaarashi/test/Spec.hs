@@ -37,6 +37,9 @@ import qualified System.CPUTime as CPUTime
 import System.FilePath ((</>))
 import qualified Yamaarashi.Executor.DeterministicSplicer as Splicer
 import qualified Yamaarashi.Daemon.PowerAndWAL as PowerWAL
+import qualified Yamaarashi.Daemon.Store as Store
+import qualified Yamaarashi.Daemon.Lease as Lease
+import Data.Time.Clock (getCurrentTime)
 import qualified Yamaarashi.Schedule.TropicalPERT as PERT
 import qualified Yamaarashi.Schedule.Quarantine as Quarantine
 import qualified Yamaarashi.WorkDAG.Ingest as Ingest
@@ -76,10 +79,9 @@ import Gargamelle.Evidence.Patch.Prim
   ( PrimPatch(..)
   , SymbolKey(..)
   , HoleId(..)
-  , DPOSpan(..)
   , PatchId(..)
   )
-import Gargamelle.Evidence.Patch.Bundle (GPatch(..), writeGPatchBundle, readGPatchBundle, emptyMorphism)
+import Gargamelle.Evidence.Patch.Bundle (GPatch(..), writeGPatchBundle, emptyMorphism)
 import Gargamelle.Evidence.GitBundle (TreeOid(..), OidHex(..))
 import Yamaarashi.Patch.Prepared
   ( HoleSynthesisStatus(..)
@@ -93,7 +95,6 @@ import qualified Yamaarashi.Campaign.Unfold as Unfold
 import Yamaarashi.Patch.Reaper
   ( ReaperError(..)
   , reapParallelGPatchBundles
-  , foldParallelGPatches
   , emitReapedFastImportStream
   )
 
@@ -177,6 +178,16 @@ tests = testGroup "Yamaarashi Suite"
       [ testProperty "reconcilePacketSnapshot is idempotent on unchanged snapshot" prop_workdag_reconcile_idempotent
       , testProperty "readyPackets selects pending packets with satisfied dependencies" prop_workdag_ready_packets
       , testProperty "detectCycles catches 2-node and 3-node dependency cycles" prop_workdag_detect_cycles
+      ]
+  , testGroup "Yamaarashi.Daemon.Store"
+      [ testProperty "optimistic lock rejection on running packets and version mismatch" prop_store_optimistic_lock_rejection
+      , testProperty "cycle rejection on in-place edit" prop_store_cycle_rejection
+      , testProperty "priority cascade ordering in nextReadyPackets" prop_store_priority_cascade_ordering
+      , testProperty "supersede and cancel semantics" prop_store_supersede_and_cancel
+      ]
+  , testGroup "Yamaarashi.Daemon.Lease"
+      [ testProperty "triage digest batching and packet quarantine" prop_lease_triage_digest
+      , testProperty "passive provider lease rollover and systemd-run formatting" prop_lease_passive_rollover_and_systemd
       ]
   ]
 
@@ -921,11 +932,12 @@ prop_prepared_materialize_and_synthesize = property $ do
   -- 3. Synthesize holes deductively with 0 tokens
   (newPrims, resolutions) <- evalIO $ synthesizePreparedHoles testDir (gpPrims sketch)
   length resolutions === 1
-  let [res] = resolutions
-  case resStatus res of
-    SynthesizedZeroToken _term rendered -> do
-      assert (T.isInfixOf "absurdVariantF" rendered)
-    UnresolvedHole msg -> fail (T.unpack msg)
+  case resolutions of
+    [res] -> case resStatus res of
+      SynthesizedZeroToken _term rendered -> do
+        assert (T.isInfixOf "absurdVariantF" rendered)
+      UnresolvedHole msg -> fail (T.unpack msg)
+    _ -> failure
 
   -- 4. Verify workspace file updated with synthesized declaration
   updatedFooContent <- evalIO $ TIO.readFile (testDir </> "src/Foo.hs")
@@ -1218,7 +1230,7 @@ prop_workdag_reconcile_idempotent = property $ do
       nodes = [nodeA, nodeB]
       (st1, delta1) = Ingest.reconcilePacketSnapshot nodes Ingest.emptyWorkDag
   Ingest.idAdded delta1 === ["TP-A", "TP-B"]
-  let (st2, delta2) = Ingest.reconcilePacketSnapshot nodes st1
+  let (_st2, delta2) = Ingest.reconcilePacketSnapshot nodes st1
   Ingest.idAdded delta2 === []
   Ingest.idUpdated delta2 === []
 
@@ -1238,3 +1250,161 @@ prop_workdag_detect_cycles = property $ do
       (st, _delta) = Ingest.reconcilePacketSnapshot [nodeX, nodeY] Ingest.emptyWorkDag
       cycles = Ingest.detectCycles st
   assert (not (null cycles))
+
+---------------------------------------------------------------------------------
+-- Store & Lease Properties (TP-YAMA-Q02-002)
+---------------------------------------------------------------------------------
+
+prop_store_optimistic_lock_rejection :: Property
+prop_store_optimistic_lock_rejection = property $ do
+  tmpRoot <- evalIO Directory.getTemporaryDirectory
+  t <- evalIO CPUTime.getCPUTime
+  let testDir = tmpRoot </> ("store-lock-test-" ++ show t)
+      dbPath = testDir </> "daemon.sqlite3"
+  evalIO $ Store.initDaemonStore dbPath
+  let camp = Store.CampaignRecord "CAMP-1" "Camp 1" 10 Store.StatePending 1 "2026-01-01" "2026-01-01"
+      arc  = Store.ArcRecord "ARC-1" "CAMP-1" "Arc 1" 5 Store.StatePending [] 1
+      pkt  = Store.PacketRecord "PKT-1" "ARC-1" "CAMP-1" "/repo" "PKT-1.dhall" "{}" 1 1 Store.StateRunning "ImplUnderFrozenGate" (Just 42) 0 1 Nothing []
+  eCamp <- evalIO $ Store.submitCampaignMatrix dbPath camp [arc]
+  eCamp === Right ()
+  ePkt <- evalIO $ Store.submitPacket dbPath pkt
+  ePkt === Right ()
+
+  -- 1. StateRunning rejection
+  resRunning <- evalIO $ Store.editPendingPacket dbPath "PKT-1" 1 (\p -> p { Store.prPriority = 99 })
+  resRunning === Left "ERR_IMMUTABLE_RUNNING"
+
+  -- 2. Version mismatch rejection on pending packet
+  evalIO $ Store.setPacketState dbPath "PKT-1" Store.StatePending
+  resVerMismatch <- evalIO $ Store.editPendingPacket dbPath "PKT-1" 999 (\p -> p { Store.prPriority = 99 })
+  case resVerMismatch of
+    Left err -> assert ("ERR_VERSION_MISMATCH" `T.isPrefixOf` err)
+    Right _  -> failure
+
+  -- 3. Successful in-place edit increments version
+  resOk <- evalIO $ Store.editPendingPacket dbPath "PKT-1" 1 (\p -> p { Store.prPriority = 99 })
+  case resOk of
+    Right p -> do
+      Store.prVersion p === 2
+      Store.prPriority p === 99
+    Left _ -> failure
+
+prop_store_cycle_rejection :: Property
+prop_store_cycle_rejection = property $ do
+  tmpRoot <- evalIO Directory.getTemporaryDirectory
+  t <- evalIO CPUTime.getCPUTime
+  let testDir = tmpRoot </> ("store-cycle-test-" ++ show t)
+      dbPath = testDir </> "daemon.sqlite3"
+  evalIO $ Store.initDaemonStore dbPath
+  let camp = Store.CampaignRecord "CAMP-1" "Camp 1" 10 Store.StatePending 1 "2026-01-01" "2026-01-01"
+      arc  = Store.ArcRecord "ARC-1" "CAMP-1" "Arc 1" 5 Store.StatePending [] 1
+      pktA = Store.PacketRecord "PKT-A" "ARC-1" "CAMP-1" "/repo" "PKT-A.dhall" "{}" 1 1 Store.StatePending "ImplUnderFrozenGate" Nothing 0 1 Nothing ["PKT-B"]
+      pktB = Store.PacketRecord "PKT-B" "ARC-1" "CAMP-1" "/repo" "PKT-B.dhall" "{}" 1 1 Store.StatePending "ImplUnderFrozenGate" Nothing 0 1 Nothing []
+  _ <- evalIO $ Store.submitCampaignMatrix dbPath camp [arc]
+  _ <- evalIO $ Store.submitPacket dbPath pktA
+  _ <- evalIO $ Store.submitPacket dbPath pktB
+
+  -- Edit PKT-B to depend on PKT-A (introducing cycle: PKT-A -> PKT-B -> PKT-A)
+  resCycle <- evalIO $ Store.editPendingPacket dbPath "PKT-B" 1 (\p -> p { Store.prDeps = ["PKT-A"] })
+  case resCycle of
+    Left err -> assert ("ERR_CYCLE" `T.isInfixOf` err)
+    Right _  -> failure
+
+prop_store_priority_cascade_ordering :: Property
+prop_store_priority_cascade_ordering = property $ do
+  tmpRoot <- evalIO Directory.getTemporaryDirectory
+  t <- evalIO CPUTime.getCPUTime
+  let testDir = tmpRoot </> ("store-prio-test-" ++ show t)
+      dbPath = testDir </> "daemon.sqlite3"
+  evalIO $ Store.initDaemonStore dbPath
+  let camp1 = Store.CampaignRecord "CAMP-1" "Low Prio Camp" 10 Store.StatePending 1 "2026-01-01" "2026-01-01"
+      camp2 = Store.CampaignRecord "CAMP-2" "High Prio Camp" 100 Store.StatePending 1 "2026-01-01" "2026-01-01"
+      arc1  = Store.ArcRecord "ARC-1" "CAMP-1" "Arc 1" 5 Store.StatePending [] 1
+      arc2  = Store.ArcRecord "ARC-2" "CAMP-2" "Arc 2" 5 Store.StatePending [] 1
+      pkt1  = Store.PacketRecord "PKT-1" "ARC-1" "CAMP-1" "/repo" "p1.dhall" "{}" 999 1 Store.StatePending "Role" Nothing 0 1 Nothing []
+      pkt2  = Store.PacketRecord "PKT-2" "ARC-2" "CAMP-2" "/repo" "p2.dhall" "{}" 1 1 Store.StatePending "Role" Nothing 0 1 Nothing []
+  _ <- evalIO $ Store.submitCampaignMatrix dbPath camp1 [arc1]
+  _ <- evalIO $ Store.submitCampaignMatrix dbPath camp2 [arc2]
+  _ <- evalIO $ Store.submitPacket dbPath pkt1
+  _ <- evalIO $ Store.submitPacket dbPath pkt2
+
+  ready <- evalIO $ Store.nextReadyPackets dbPath
+  -- CAMP-2 has priority 100 > CAMP-1 priority 10, so PKT-2 must come before PKT-1
+  map Store.prPacketId ready === ["PKT-2", "PKT-1"]
+
+prop_store_supersede_and_cancel :: Property
+prop_store_supersede_and_cancel = property $ do
+  tmpRoot <- evalIO Directory.getTemporaryDirectory
+  t <- evalIO CPUTime.getCPUTime
+  let testDir = tmpRoot </> ("store-supersede-test-" ++ show t)
+      dbPath = testDir </> "daemon.sqlite3"
+  evalIO $ Store.initDaemonStore dbPath
+  let camp = Store.CampaignRecord "CAMP-1" "Camp 1" 10 Store.StatePending 1 "2026-01-01" "2026-01-01"
+      arc  = Store.ArcRecord "ARC-1" "CAMP-1" "Arc 1" 5 Store.StatePending [] 1
+      pkt1 = Store.PacketRecord "PKT-ORIG" "ARC-1" "CAMP-1" "/repo" "p1.dhall" "{}" 1 1 Store.StateRunning "Role" (Just 8888) 0 1 Nothing []
+      pkt2 = Store.PacketRecord "PKT-REP"  "ARC-1" "CAMP-1" "/repo" "p2.dhall" "{}" 1 1 Store.StatePending "Role" Nothing 0 1 Nothing []
+  _ <- evalIO $ Store.submitCampaignMatrix dbPath camp [arc]
+  _ <- evalIO $ Store.submitPacket dbPath pkt1
+
+  resSupersede <- evalIO $ Store.cancelOrSupersedePacket dbPath "PKT-ORIG" (Just pkt2)
+  resSupersede === Right (Just 8888)
+
+  mOrig <- evalIO $ Store.getPacket dbPath "PKT-ORIG"
+  case mOrig of
+    Just o -> do
+      Store.prState o === Store.StateSuperseded
+      Store.prSupersededBy o === Just "PKT-REP"
+    Nothing -> failure
+
+  mRep <- evalIO $ Store.getPacket dbPath "PKT-REP"
+  case mRep of
+    Just r  -> Store.prState r === Store.StatePending
+    Nothing -> failure
+
+prop_lease_triage_digest :: Property
+prop_lease_triage_digest = property $ do
+  tmpRoot <- evalIO Directory.getTemporaryDirectory
+  t <- evalIO CPUTime.getCPUTime
+  let testDir = tmpRoot </> ("lease-triage-test-" ++ show t)
+      dbPath = testDir </> "daemon.sqlite3"
+  evalIO $ Store.initDaemonStore dbPath
+  let camp = Store.CampaignRecord "CAMP-1" "Camp 1" 10 Store.StatePending 1 "2026-01-01" "2026-01-01"
+      arc  = Store.ArcRecord "ARC-1" "CAMP-1" "Arc 1" 5 Store.StatePending [] 1
+      pkt  = Store.PacketRecord "PKT-FAIL" "ARC-1" "CAMP-1" "/repo" "p.dhall" "{}" 1 1 Store.StateRunning "Role" Nothing 0 1 Nothing []
+  _ <- evalIO $ Store.submitCampaignMatrix dbPath camp [arc]
+  _ <- evalIO $ Store.submitPacket dbPath pkt
+
+  digestPath <- evalIO $ Lease.recordTriageDigest dbPath "PKT-FAIL" "FrozenGateV3" ["fatal error: mutant survived"] ["src/Target.hs"] "1 mutant survived"
+  exists <- evalIO $ Directory.doesFileExist digestPath
+  exists === True
+
+  mPkt <- evalIO $ Store.getPacket dbPath "PKT-FAIL"
+  case mPkt of
+    Just p  -> Store.prState p === Store.StateBlockedTriage
+    Nothing -> failure
+
+prop_lease_passive_rollover_and_systemd :: Property
+prop_lease_passive_rollover_and_systemd = property $ do
+  tmpRoot <- evalIO Directory.getTemporaryDirectory
+  t <- evalIO CPUTime.getCPUTime
+  let testDir = tmpRoot </> ("lease-rollover-test-" ++ show t)
+      dbPath = testDir </> "daemon.sqlite3"
+  evalIO $ Store.initDaemonStore dbPath
+
+  -- Record passive rate limit
+  lease <- evalIO $ Lease.recordRateLimitMeta dbPath "gemini" (Just 120) (Just 0)
+  Lease.lsRemainingReq lease === 0
+  assert (Lease.lsBackoffUntilEpoch lease > 0)
+
+  -- Plan graceful park
+  let pkt = Store.PacketRecord "P1" "A1" "C1" "/r" "p.dhall" "{}" 1 1 Store.StatePending "R" Nothing 0 1 Nothing []
+  nowUtc <- evalIO getCurrentTime
+  let parkPlan = Lease.planGracefulPark [pkt] [lease] nowUtc
+  case parkPlan of
+    Lease.ParkUntil wakeUtc -> do
+      assert (wakeUtc > nowUtc)
+      let args = Lease.renderSystemdWakeupArgs "yamaarashi-test" wakeUtc
+      assert ("--user" `elem` args)
+      assert ("--once" `elem` args)
+    _ -> failure
+

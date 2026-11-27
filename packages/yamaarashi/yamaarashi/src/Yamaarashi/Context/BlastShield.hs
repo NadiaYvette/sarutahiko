@@ -2,6 +2,7 @@
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# OPTIONS_GHC -Wno-partial-fields #-}
 
 -- | Module      : Yamaarashi.Context.BlastShield
 -- Description : Stage 1 Pre-Ingestion Tool Output Spill & GHC Digest Filter

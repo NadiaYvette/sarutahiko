@@ -24,6 +24,7 @@ common commons
         -Wmissing-home-modules
         -Wpartial-fields
         -Wredundant-constraints
+        -Werror
 
 library
     import:           commons
@@ -36,6 +37,8 @@ library
         Yamaarashi.Sandbox.Airgap
         Yamaarashi.Executor.DeterministicSplicer
         Yamaarashi.Daemon.PowerAndWAL
+        Yamaarashi.Daemon.Store
+        Yamaarashi.Daemon.Lease
         Yamaarashi.Schedule.TropicalPERT
         Yamaarashi.Scheduler.ConcurrentZ3Pool
         Yamaarashi.Schedule.Quarantine
@@ -53,6 +56,7 @@ library
         filepath,
         directory,
         process,
+        time,
         aeson,
         kagami-ita-observability,
         polytropos-core,
@@ -87,6 +91,7 @@ test-suite yamaarashi-test
         filepath,
         directory,
         process,
+        time,
         aeson,
         kagami-ita-observability,
         yamaarashi,

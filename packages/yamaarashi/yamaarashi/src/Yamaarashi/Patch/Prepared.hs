@@ -27,12 +27,9 @@ module Yamaarashi.Patch.Prepared
   , renderSynTerm
   ) where
 
-import Control.Exception (throwIO)
-import Control.Monad (forM, when)
-import Data.ByteString (ByteString)
+import Control.Monad (when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
-import Data.Kind (Type)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -45,7 +42,6 @@ import System.FilePath (takeDirectory, (</>))
 import Darcs.Patch.Witnesses
   ( FL (..)
   , Sealed2 (..)
-  , seal2
   )
 import Darcs.Patch.Prim.Structural (SetOp (..))
 import Gargamelle.Evidence.Patch.Prim
@@ -60,7 +56,6 @@ import Gargamelle.Evidence.Patch.Prim
 import Gargamelle.Evidence.Patch.Bundle
   ( GPatch (..)
   , readGPatchBundle
-  , writeGPatchBundle
   )
 import Gargamelle.Core.Institution.Liquid
   ( BinOp (..)
@@ -125,7 +120,7 @@ applyPrim rootDir = \case
     let updated = applyHsHeaderEdit section op val curr
     TIO.writeFile target updated
 
-  PrimAstDPO relPath (SymbolKey sym) (DPOSpan beforeAST afterAST) -> do
+  PrimAstDPO relPath (SymbolKey _sym) (DPOSpan beforeAST afterAST) -> do
     let target = rootDir </> relPath
     createDirectoryIfMissing True (takeDirectory target)
     exists <- doesFileExist target
@@ -211,7 +206,7 @@ synthesizePreparedHoles rootDir = go
       PrimSynquidHole relPath (SymbolKey sym) (HoleId hId) rschema basis -> do
         res <- tryDeductiveSynthesis rootDir relPath sym hId rschema basis
         case resStatus res of
-          SynthesizedZeroToken term renderedCode -> do
+          SynthesizedZeroToken _term renderedCode -> do
             let target = rootDir </> relPath
             exists <- doesFileExist target
             when exists $ do

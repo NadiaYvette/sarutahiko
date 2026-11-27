@@ -28,18 +28,12 @@ module Yamaarashi.Patch.Reaper
   ) where
 
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS
-import qualified Data.ByteString.Char8 as BSC
-import Data.Kind (Type)
-import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
 
 import Darcs.Patch.Witnesses
-  ( FL (..)
-  , (+>+)
+  ( (+>+)
   , (:\/:) (..)
   , (:/\:) (..)
   , Sealed2 (..)
@@ -47,7 +41,6 @@ import Darcs.Patch.Witnesses
   )
 import Gargamelle.Evidence.Patch.Prim
   ( PatchId (..)
-  , PrimPatch (..)
   )
 import Gargamelle.Evidence.Patch.Bundle
   ( GPatch (..)
@@ -55,13 +48,11 @@ import Gargamelle.Evidence.Patch.Bundle
   , readGPatchBundle
   )
 import Gargamelle.Evidence.GitBundle
-  ( TreeOid (..)
-  , emitGitFastImportStream
+  ( emitGitFastImportStream
   , gpatchRefPrefix
   )
 import Gargamelle.FOL.LiquidHyperdoctrine
-  ( Hyperdoctrine (..)
-  , LiquidSubHyperdoctrine (..)
+  ( LiquidSubHyperdoctrine (..)
   )
 import Gargamelle.Sheaf.LatticeCohomology
   ( SheafVertexSpec (..)
@@ -88,7 +79,7 @@ instance Show ReaperResult where
 
 -- | Reap a list of .gpatch bundle files from disk, merging them in parallel.
 reapParallelGPatchBundles
-  :: (Hyperdoctrine h, LiquidSubHyperdoctrine h)
+  :: LiquidSubHyperdoctrine h
   => h
   -> [FilePath]
   -> IO (Either ReaperError (Sealed2 GPatch))
@@ -103,7 +94,7 @@ reapParallelGPatchBundles h paths = do
 
 -- | Fold a list of Sealed2 GPatches that share the same base commit.
 foldParallelGPatches
-  :: (Hyperdoctrine h, LiquidSubHyperdoctrine h)
+  :: LiquidSubHyperdoctrine h
   => h
   -> [Sealed2 GPatch]
   -> IO (Either ReaperError (Sealed2 GPatch))
@@ -111,7 +102,7 @@ foldParallelGPatches _ [] =
   pure $ Left (ReaperIoError "Empty list of patches passed to foldParallelGPatches")
 foldParallelGPatches _ [single] =
   pure $ Right single
-foldParallelGPatches h (firstPatch : rest) = go firstPatch rest 1
+foldParallelGPatches h (firstPatch : rest) = go firstPatch rest (1 :: Int)
   where
     go acc [] _ = pure $ Right acc
     go (Sealed2 (pAcc :: GPatch wX wA)) (Sealed2 pNext : ps) idx = do
@@ -126,7 +117,7 @@ foldParallelGPatches h (firstPatch : rest) = go firstPatch rest 1
 -- | Pairwise merge of two parallel GPatches under Hyperdoctrine.
 -- Combines their primitives, accumulates dependencies, and advances result tree.
 mergePairwiseGPatches
-  :: forall h wX wA wB. (Hyperdoctrine h, LiquidSubHyperdoctrine h)
+  :: forall h wX wA wB. LiquidSubHyperdoctrine h
   => h
   -> GPatch wX wA
   -> GPatch wX wB
