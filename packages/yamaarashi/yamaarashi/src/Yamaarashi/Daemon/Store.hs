@@ -198,6 +198,12 @@ initDaemonStore dbPath = withStoreDb dbPath $ \db -> do
     \  backoff_until_epoch INT NOT NULL DEFAULT 0,\
     \  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\
     \);"
+  SQLite.exec db
+    "INSERT OR IGNORE INTO campaigns (campaign_id, title, priority, state, version) \
+    \VALUES ('CAMPAIGN-DEFAULT', 'Default Campaign', 0, 'pending', 1);"
+  SQLite.exec db
+    "INSERT OR IGNORE INTO arcs (arc_id, campaign_id, title, priority, state, depends_on_json, version) \
+    \VALUES ('ARC-DEFAULT', 'CAMPAIGN-DEFAULT', 'Default Arc', 0, 'pending', '[]', 1);"
 
 -- | Submit a campaign and its constituent arcs transactionally.
 submitCampaignMatrix :: FilePath -> CampaignRecord -> [ArcRecord] -> IO (Either Text ())

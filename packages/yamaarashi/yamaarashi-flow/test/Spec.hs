@@ -2,7 +2,9 @@
 
 module Main (main) where
 
+import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (SomeException, finally, try)
+import Control.Monad (forM_)
 import qualified Data.ByteString.Char8 as BSC
 import Data.IORef
 import qualified Data.Map.Strict as Map
@@ -11,12 +13,21 @@ import qualified Data.Text as T
 import Hedgehog
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
-import System.Directory (getTemporaryDirectory, removeFile)
+import System.Directory
+  ( createDirectoryIfMissing
+  , doesFileExist
+  , getTemporaryDirectory
+  , removeDirectoryRecursive
+  , removeFile
+  )
+import System.FilePath ((</>))
 import System.IO (hClose, openTempFile)
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import Test.Tasty
 import Test.Tasty.Hedgehog
 import Yamaarashi.Flow
+import qualified Yamaarashi.Daemon.Control as Ctl
+import qualified Yamaarashi.Daemon.Store as Store
 
 main :: IO ()
 main = setLocaleEncoding utf8 >> defaultMain tests
@@ -31,6 +42,9 @@ tests = testGroup "Yamaarashi Flow Scheduler"
   , testProperty "Kanban board: ASCII rendering formats columns with cards" prop_kanban_ascii_rendering
   , testProperty "Task ledger: direct-sqlite event append and ordered retrieval" prop_task_ledger_direct_sqlite
   , testProperty "Task ledger: database vacuum cleans up storage" prop_task_ledger_vacuum
+  , testProperty "AF_UNIX daemon RPC roundtrip, live mutation, and immutable running rejection" prop_control_af_unix_roundtrip_and_lifecycle
+  , testProperty "Pure DAG renderers produce ASCII tree and Graphviz DOT with semantic colors" prop_pure_dag_renderers
+  , testProperty "CLI daemon args parsing obeys options" prop_cli_parse_daemon_args
   ]
 
 -- | 3-step pipeline: nodeA -> nodeB -> nodeC
@@ -255,4 +269,145 @@ prop_task_ledger_vacuum = property $ do
       vacuumTaskLedger tmpFile
       readTaskEvents tmpFile taskId
   length res === 1
+
+---------------------------------------------------------------------------------
+-- AF_UNIX Daemon Control & DAG Properties (TP-YAMA-Q02-004)
+---------------------------------------------------------------------------------
+
+prop_pure_dag_renderers :: Property
+prop_pure_dag_renderers = property $ do
+  let p1 = Store.PacketRecord "PKT-001" "ARC-1" "CAMP-1" "." "p1.json" "{}" 5 4 Store.StatePending "Impl" Nothing 0 1 Nothing []
+      p2 = Store.PacketRecord "PKT-002" "ARC-1" "CAMP-1" "." "p2.json" "{}" 5 4 Store.StateRunning "Impl" (Just 123) 0 1 Nothing ["PKT-001"]
+      p3 = Store.PacketRecord "PKT-003" "ARC-1" "CAMP-1" "." "p3.json" "{}" 5 4 Store.StateBlockedTriage "Impl" Nothing 1 1 Nothing ["PKT-002"]
+      p4 = Store.PacketRecord "PKT-004" "ARC-1" "CAMP-1" "." "p4.json" "{}" 5 4 Store.StateCompleted "Impl" Nothing 0 1 Nothing []
+      pkts = [p1, p2, p3, p4]
+
+      ascii = Ctl.renderDagAscii pkts
+  assert ("=== Yamaarashi WorkDAG State ===" `T.isInfixOf` ascii)
+  assert ("[READY]" `T.isInfixOf` ascii)
+  assert ("[RUNNING]" `T.isInfixOf` ascii)
+  assert ("[BLOCKED_TRIAGE]" `T.isInfixOf` ascii)
+  assert ("[COMPLETED]" `T.isInfixOf` ascii)
+
+  let dot = Ctl.renderDagDot pkts
+  assert ("digraph YamaarashiWorkDAG {" `T.isInfixOf` dot)
+  assert ("#fff275" `T.isInfixOf` dot)
+  assert ("#ff7b72" `T.isInfixOf` dot)
+  assert ("#7ee787" `T.isInfixOf` dot)
+  assert ("\"PKT-001\" -> \"PKT-002\";" `T.isInfixOf` dot)
+
+prop_control_af_unix_roundtrip_and_lifecycle :: Property
+prop_control_af_unix_roundtrip_and_lifecycle = property $ do
+  tmpRoot <- evalIO getTemporaryDirectory
+  t <- forAll $ Gen.int (Range.linear 1000 999999)
+  let testDir = tmpRoot </> ("yama-ctl-test-" ++ show t)
+      sockPath = testDir </> "ctl.sock"
+      dbPath = testDir </> "events.sqlite3"
+      pktPath1 = testDir </> "PKT-01.json"
+      pktPath2 = testDir </> "PKT-01-v2.json"
+
+  evalIO $ createDirectoryIfMissing True testDir
+  evalIO $ writeFile pktPath1 "{\"schemaVersion\":\"3.0.0\",\"id\":\"PKT-01\",\"title\":\"Test Packet\"}"
+  evalIO $ writeFile pktPath2 "{\"schemaVersion\":\"3.0.0\",\"id\":\"PKT-01\",\"title\":\"Test Packet Updated\"}"
+
+  let cfg = Ctl.DaemonConfig
+        { Ctl.dcSocketPath = Just sockPath
+        , Ctl.dcDbPath     = dbPath
+        , Ctl.dcMplCap     = 4
+        , Ctl.dcMode       = "interactive"
+        , Ctl.dcOnce       = False
+        , Ctl.dcNoSystemd  = True
+        }
+
+  daemonTidRef <- evalIO $ newIORef Nothing
+  let cleanup = do
+        mTid <- readIORef daemonTidRef
+        forM_ mTid killThread
+        _ <- try @SomeException (removeDirectoryRecursive testDir)
+        pure ()
+
+  evalIO $ (`finally` cleanup) $ do
+    -- 1. Fork daemon in background
+    tid <- forkIO $ Ctl.runDaemonServer cfg
+    writeIORef daemonTidRef (Just tid)
+
+    -- 2. Wait up to 1 second for socket to appear
+    let waitSock (n :: Int) = do
+          ex <- doesFileExist sockPath
+          if ex || n <= 0
+            then pure ()
+            else threadDelay 50000 >> waitSock (n - 1)
+    waitSock 20
+
+    -- 3. Ping
+    rPing <- Ctl.sendControlReq sockPath Ctl.ReqPing
+    case rPing of
+      Right Ctl.RespPong -> pure ()
+      _                  -> error "Expected RespPong"
+
+    -- 4. Submit
+    rSub <- Ctl.sendControlReq sockPath (Ctl.ReqSubmit pktPath1)
+    case rSub of
+      Right (Ctl.RespOk _) -> pure ()
+      _                    -> error "Expected RespOk on submit"
+
+    -- 5. Status
+    rStat <- Ctl.sendControlReq sockPath (Ctl.ReqStatus False True)
+    case rStat of
+      Right (Ctl.RespStatus st) ->
+        if "PKT-01" `T.isInfixOf` st
+          then pure ()
+          else error "Expected PKT-01 in status"
+      _ -> error "Expected RespStatus"
+
+    -- 6. Reprioritize
+    rPrio <- Ctl.sendControlReq sockPath (Ctl.ReqReprioritize "packet" "PKT-01" 9)
+    case rPrio of
+      Right (Ctl.RespOk _) -> pure ()
+      _                    -> error "Expected RespOk on reprioritize"
+
+    -- 7. Edit pending packet
+    rEdit <- Ctl.sendControlReq sockPath (Ctl.ReqEditPacket "PKT-01" pktPath2)
+    case rEdit of
+      Right (Ctl.RespOk _) -> pure ()
+      _                    -> error "Expected RespOk on edit pending"
+
+    -- 8. Reject edit on running packet with ERR_IMMUTABLE_RUNNING
+    Store.setPacketState dbPath "PKT-01" Store.StateRunning
+
+    rEditRunning <- Ctl.sendControlReq sockPath (Ctl.ReqEditPacket "PKT-01" pktPath2)
+    case rEditRunning of
+      Right (Ctl.RespError err) ->
+        if "ERR_IMMUTABLE_RUNNING" `T.isInfixOf` err
+          then pure ()
+          else error ("Expected ERR_IMMUTABLE_RUNNING, got: " ++ T.unpack err)
+      _ -> error "Expected RespError on running edit"
+
+    -- 9. Pause
+    rPause <- Ctl.sendControlReq sockPath (Ctl.ReqPause "packet" "PKT-01")
+    case rPause of
+      Right (Ctl.RespOk _) -> pure ()
+      _                    -> error "Expected RespOk on pause"
+
+    -- 10. Set MPL
+    rMpl <- Ctl.sendControlReq sockPath (Ctl.ReqSetMpl 8)
+    case rMpl of
+      Right (Ctl.RespOk _) -> pure ()
+      _                    -> error "Expected RespOk on set-mpl"
+
+    -- 11. Drain
+    rDrain <- Ctl.sendControlReq sockPath Ctl.ReqDrain
+    case rDrain of
+      Right (Ctl.RespOk _) -> pure ()
+      _                    -> error "Expected RespOk on drain"
+
+prop_cli_parse_daemon_args :: Property
+prop_cli_parse_daemon_args = property $ do
+  mpl <- forAll $ Gen.int (Range.linear 1 64)
+  let cfg = Ctl.parseDaemonArgs ["--socket", "/tmp/sock", "--mpl", show mpl, "--once", "--no-systemd"] Ctl.defaultDaemonConfig
+  Ctl.dcSocketPath cfg === Just "/tmp/sock"
+  Ctl.dcMplCap cfg === mpl
+  Ctl.dcOnce cfg === True
+  Ctl.dcNoSystemd cfg === True
+
 
