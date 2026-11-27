@@ -1,206 +1,21 @@
 diff --git a/packages/yamaarashi/yamaarashi-flow/app/CLI.hs b/packages/yamaarashi/yamaarashi-flow/app/CLI.hs
 new file mode 100644
-index 0000000..77300b2
+index 0000000..f973c18
 --- /dev/null
 +++ b/packages/yamaarashi/yamaarashi-flow/app/CLI.hs
-@@ -0,0 +1,191 @@
-+{-# LANGUAGE OverloadedStrings #-}
-+{-# LANGUAGE ScopedTypeVariables #-}
-+
+@@ -0,0 +1,6 @@
 +module Main (main) where
 +
-+import Control.Exception (SomeException, try)
-+import Control.Monad (when)
-+import qualified Data.ByteString.Lazy as BSL
-+import Data.Char (toLower)
-+import Data.Text (Text)
-+import qualified Data.Text as T
-+import qualified Data.Text.IO as TIO
-+import GHC.IO.Encoding (setLocaleEncoding, utf8)
-+import System.Directory (doesFileExist, findExecutable)
-+import System.Environment (getArgs, getExecutablePath)
-+import System.Exit (ExitCode (..), exitFailure, exitSuccess, exitWith)
-+import System.FilePath (takeDirectory, (</>))
-+import qualified System.Process.Typed as P
-+
-+import Yamaarashi.Daemon.Control
-+  ( ControlReq (..)
-+  , ControlResp (..)
-+  , DaemonConfig (..)
-+  , defaultControlSocketPath
-+  , defaultDaemonConfig
-+  , runDaemonServer
-+  , sendControlReq
-+  )
++import qualified Yamaarashi.Daemon.Control as Ctl
 +
 +main :: IO ()
-+main = do
-+  setLocaleEncoding utf8
-+  args <- getArgs
-+  case args of
-+    -- Help
-+    ["--help"] -> printHelp >> exitSuccess
-+    ["-h"]     -> printHelp >> exitSuccess
-+    []         -> printHelp >> exitFailure
-+
-+    -- Daemon supervisor subcommand
-+    ("daemon" : dArgs) -> handleDaemon dArgs
-+
-+    -- Subcommands delegated to daemon socket
-+    ["submit", path] -> handleClientReq (ReqSubmit path)
-+    ("status" : sArgs) -> handleStatus sArgs
-+    ["inspect", pid] -> handleClientReq (ReqInspect (T.pack pid))
-+    ("dag" : dArgs) -> handleDag dArgs
-+    ["pause", kind, sid] -> handleClientReq (ReqPause (T.pack kind) (T.pack sid))
-+    ["reprioritize", kind, sid, prioStr] ->
-+      case reads prioStr of
-+        [(prio, "")] -> handleClientReq (ReqReprioritize (T.pack kind) (T.pack sid) prio)
-+        _            -> putStrLn "Error: Invalid priority integer" >> exitFailure
-+    ["edit-packet", eid, newPath] -> handleClientReq (ReqEditPacket (T.pack eid) newPath)
-+    ["cancel", pid] -> handleClientReq (ReqCancel (T.pack pid))
-+    ["supersede", oldId, repPath] -> handleClientReq (ReqSupersede (T.pack oldId) repPath)
-+    ["set-mpl", mplStr] ->
-+      case reads mplStr of
-+        [(mpl, "")] -> handleClientReq (ReqSetMpl mpl)
-+        _           -> putStrLn "Error: Invalid MPL integer" >> exitFailure
-+    ("triage" : _) -> handleClientReq ReqTriageNext
-+    ["drain"] -> handleClientReq ReqDrain
-+    ["ping"] -> handleClientReq ReqPing
-+
-+    -- Gate delegation subcommand
-+    ("gate" : gArgs) -> delegateToTool "yamaarashi-v3-gate" gArgs
-+
-+    -- Exec delegation subcommand (compatibility with yamaarashi-exec)
-+    ("exec" : eArgs) -> delegateToTool "yamaarashi-exec" eArgs
-+
-+    -- Direct compatibility: run/campaign/snapshot/autoheal/telemetry/kanban
-+    (cmd : rest)
-+      | cmd `elem` ["run", "campaign", "snapshot", "autoheal", "telemetry", "kanban"] ->
-+          delegateToTool "yamaarashi-exec" (cmd : rest)
-+      | otherwise -> do
-+          putStrLn $ "Error: Unknown subcommand '" ++ cmd ++ "'"
-+          putStrLn "Run 'yamaarashi --help' for available subcommands."
-+          exitFailure
-+
-+---------------------------------------------------------------------------------
-+-- Subcommand Handlers
-+---------------------------------------------------------------------------------
-+
-+handleStatus :: [String] -> IO ()
-+handleStatus args = do
-+  let wantJson = "--json" `elem` args
-+      wantTree = "--tree" `elem` args
-+  handleClientReq (ReqStatus wantJson wantTree)
-+
-+handleDag :: [String] -> IO ()
-+handleDag args = do
-+  let wantDot = "--dot" `elem` args
-+  handleClientReq (ReqDag wantDot)
-+
-+handleClientReq :: ControlReq -> IO ()
-+handleClientReq req = do
-+  sockPath <- defaultControlSocketPath
-+  res <- sendControlReq sockPath req
-+  case res of
-+    Left err -> do
-+      TIO.putStrLn $ "Error: " <> err
-+      exitFailure
-+    Right resp -> case resp of
-+      RespOk msg -> do
-+        TIO.putStrLn msg
-+        exitSuccess
-+      RespStatus st -> do
-+        TIO.putStrLn st
-+        exitSuccess
-+      RespDag dag -> do
-+        TIO.putStrLn dag
-+        exitSuccess
-+      RespPong -> do
-+        putStrLn "PONG"
-+        exitSuccess
-+      RespTriage Nothing -> do
-+        putStrLn "No triage bundles pending in .yamaarashi/triage-inbox/"
-+        exitSuccess
-+      RespTriage (Just t) -> do
-+        TIO.putStrLn t
-+        exitSuccess
-+      RespError err -> do
-+        TIO.putStrLn $ "Error: " <> err
-+        exitFailure
-+
-+handleDaemon :: [String] -> IO ()
-+handleDaemon args = do
-+  let cfg = parseDaemonArgs args defaultDaemonConfig
-+  runDaemonServer cfg
-+
-+parseDaemonArgs :: [String] -> DaemonConfig -> DaemonConfig
-+parseDaemonArgs [] cfg = cfg
-+parseDaemonArgs ("--socket" : p : rest) cfg = parseDaemonArgs rest (cfg { dcSocketPath = Just p })
-+parseDaemonArgs ("--db" : p : rest) cfg = parseDaemonArgs rest (cfg { dcDbPath = p })
-+parseDaemonArgs ("--mpl" : nStr : rest) cfg =
-+  case reads nStr of
-+    [(n, "")] -> parseDaemonArgs rest (cfg { dcMplCap = n })
-+    _         -> parseDaemonArgs rest cfg
-+parseDaemonArgs ("--mode" : m : rest) cfg = parseDaemonArgs rest (cfg { dcMode = T.pack m })
-+parseDaemonArgs ("--once" : rest) cfg = parseDaemonArgs rest (cfg { dcOnce = True })
-+parseDaemonArgs ("--no-systemd" : rest) cfg = parseDaemonArgs rest (cfg { dcNoSystemd = True })
-+parseDaemonArgs (_ : rest) cfg = parseDaemonArgs rest cfg
-+
-+delegateToTool :: String -> [String] -> IO ()
-+delegateToTool tool args = do
-+  selfPath <- getExecutablePath
-+  let sibling = takeDirectory selfPath </> tool
-+  siblingExists <- doesFileExist sibling
-+  exePath <- if siblingExists
-+    then pure sibling
-+    else do
-+      mPath <- findExecutable tool
-+      case mPath of
-+        Just p  -> pure p
-+        Nothing -> pure tool
-+  let procConf = P.proc exePath args
-+  code <- P.runProcess procConf
-+  exitWith code
-+
-+printHelp :: IO ()
-+printHelp = do
-+  putStrLn "Usage: yamaarashi <subcommand> [<args>]"
-+  putStrLn ""
-+  putStrLn "Unified CLI for the Yamaarashi autonomous workflow and daemon engine."
-+  putStrLn ""
-+  putStrLn "Subcommands:"
-+  putStrLn "  daemon [--socket PATH] [--db PATH] [--mpl N] [--mode interactive|throughput] [--once] [--no-systemd]"
-+  putStrLn "                              Run the detached AF_UNIX scheduler daemon"
-+  putStrLn "  submit <path>               Submit a CampaignMatrix (.dhall) or TaskPacketV3 (.dhall/.yaml)"
-+  putStrLn "  status [--tree] [--json]    Display live workDAG blackboard status"
-+  putStrLn "  inspect <packet-id>         Inspect raw packet JSON spec and status"
-+  putStrLn "  dag [--ascii|--dot]         Render live dependency DAG (ASCII tree or Graphviz DOT)"
-+  putStrLn "  pause <kind> <id>           Pause execution of campaign, arc, or packet"
-+  putStrLn "  reprioritize <kind> <id> <prio>"
-+  putStrLn "                              Update priority of a workDAG node in-place"
-+  putStrLn "  edit-packet <id> <path>     Edit a pending packet in-place (rejects running packets)"
-+  putStrLn "  cancel <id>                 Cancel a running or pending packet and rollback worktree"
-+  putStrLn "  supersede <old-id> <path>   Atomically cancel an obsolete packet with a replacement"
-+  putStrLn "  set-mpl <n>                 Dynamically adjust worker multiprogramming level cap"
-+  putStrLn "  triage [--next]             Inspect and pop pending failure digests from triage inbox"
-+  putStrLn "  drain                       Stop spawning new workers and wait for active slots to exit"
-+  putStrLn "  ping                        Ping the detached daemon over AF_UNIX socket"
-+  putStrLn "  exec <args>                 Forward directly to yamaarashi-exec execution runner"
-+  putStrLn "  gate <args>                 Forward directly to yamaarashi-v3-gate Schema V3 auditor"
-+  putStrLn ""
-+  putStrLn "Compatibility subcommands (delegated to 'yamaarashi exec'):"
-+  putStrLn "  run [--allow-metered] <path>  Execute single task packet"
-+  putStrLn "  campaign (unfold|run) <path>  Unfold and execute campaign matrix"
-+  putStrLn "  snapshot <id> [...]           Reconcile workDAG packet snapshot"
-+  putStrLn "  autoheal                      Run HLS autoheal pass on worktree"
-+  putStrLn "  telemetry [<id>]              Display execution telemetry and PERT slack"
-+  putStrLn "  kanban [<db-path>]            Display ASCII Kanban projection of task ledger"
++main = Ctl.runCli
 diff --git a/packages/yamaarashi/yamaarashi-flow/src/Yamaarashi/Daemon/Control.hs b/packages/yamaarashi/yamaarashi-flow/src/Yamaarashi/Daemon/Control.hs
 new file mode 100644
-index 0000000..a6133d8
+index 0000000..36b3e85
 --- /dev/null
 +++ b/packages/yamaarashi/yamaarashi-flow/src/Yamaarashi/Daemon/Control.hs
-@@ -0,0 +1,603 @@
+@@ -0,0 +1,759 @@
 +{-# LANGUAGE DeriveGeneric #-}
 +{-# LANGUAGE DerivingStrategies #-}
 +{-# LANGUAGE LambdaCase #-}
@@ -221,6 +36,8 @@ index 0000000..a6133d8
 +  , runDaemonServer
 +  , renderDagAscii
 +  , renderDagDot
++  , parseDaemonArgs
++  , runCli
 +  ) where
 +
 +import Control.Concurrent
@@ -255,18 +72,21 @@ index 0000000..a6133d8
 +import Data.Text (Text)
 +import qualified Data.Text as T
 +import qualified Data.Text.Encoding as TE
++import qualified Data.Text.IO as TIO
 +import GHC.Generics (Generic)
++import GHC.IO.Encoding (setLocaleEncoding, utf8)
 +import qualified Network.Socket as Socket
 +import qualified Network.Socket.ByteString as SocketByteString
 +import System.Directory
 +  ( createDirectoryIfMissing
 +  , doesDirectoryExist
 +  , doesFileExist
++  , findExecutable
 +  , listDirectory
 +  , removeFile
 +  )
-+import System.Environment (lookupEnv)
-+import System.Exit (ExitCode (..))
++import System.Environment (getArgs, getExecutablePath, lookupEnv)
++import System.Exit (ExitCode (..), exitFailure, exitSuccess, exitWith)
 +import System.FilePath (takeBaseName, takeDirectory, (</>))
 +import System.Posix.Files (setFileMode)
 +import System.Posix.Signals
@@ -277,6 +97,7 @@ index 0000000..a6133d8
 +  , sigTERM
 +  )
 +import System.Posix.User (getEffectiveUserID)
++import qualified System.Process.Typed as P
 +
 +import Yamaarashi.Daemon.Lease
 +  ( recordTriageDigest
@@ -372,19 +193,10 @@ index 0000000..a6133d8
 +defaultControlSocketPath = do
 +  mXdg <- lookupEnv "XDG_RUNTIME_DIR"
 +  case mXdg of
-+    Just xdg | not (null xdg) -> do
-+      let dir = xdg
-+          sock = dir </> "yamaarashi.sock"
-+      createDirectoryIfMissing True dir
-+      void (try (setFileMode dir 0o700) :: IO (Either SomeException ()))
-+      pure sock
++    Just xdg | not (null xdg) -> pure (xdg </> "yamaarashi.sock")
 +    _ -> do
 +      uid <- getEffectiveUserID
-+      let dir = "/tmp/yamaarashi-" ++ show uid
-+          sock = dir </> "yamaarashi.sock"
-+      createDirectoryIfMissing True dir
-+      void (try (setFileMode dir 0o700) :: IO (Either SomeException ()))
-+      pure sock
++      pure ("/tmp/yamaarashi-" ++ show uid </> "yamaarashi.sock")
 +
 +-- | Connect to AF_UNIX daemon socket, transmit JSON line request, and await JSON line response.
 +sendControlReq :: FilePath -> ControlReq -> IO (Either Text ControlResp)
@@ -510,6 +322,7 @@ index 0000000..a6133d8
 +    Nothing -> defaultControlSocketPath
 +
 +  createDirectoryIfMissing True (takeDirectory sockPath)
++  void (try (setFileMode (takeDirectory sockPath) 0o700) :: IO (Either SomeException ()))
 +  createDirectoryIfMissing True (takeDirectory (dcDbPath cfg))
 +
 +  -- Initialize SQLite blackboard schema
@@ -565,7 +378,7 @@ index 0000000..a6133d8
 +    go = do
 +      connRes <- try (Socket.accept serverSock) :: IO (Either SomeException (Socket.Socket, Socket.SockAddr))
 +      case connRes of
-+        Left _ -> pure ()
++        Left (_err :: SomeException) -> threadDelay 50000
 +        Right (clientSock, _) -> do
 +          void $ forkIO $ handleClient clientSock
 +          go
@@ -804,8 +617,166 @@ index 0000000..a6133d8
 +            atomically $ modifyTVar' activeVar (Map.delete pid)
 +            void (tryPutMVar wakeSignal ())
 +        )
++
++---------------------------------------------------------------------------------
++-- Unified CLI Implementation
++---------------------------------------------------------------------------------
++
++-- | Unified CLI entrypoint for yamaarashi subcommand dispatcher.
++runCli :: IO ()
++runCli = do
++  setLocaleEncoding utf8
++  args <- getArgs
++  case args of
++    ["--help"] -> printHelp >> exitSuccess
++    ["-h"]     -> printHelp >> exitSuccess
++    []         -> printHelp >> exitFailure
++
++    ("daemon" : dArgs) -> handleDaemon dArgs
++
++    ["submit", path] -> handleClientReq (ReqSubmit path)
++    ("status" : sArgs) -> handleStatus sArgs
++    ["inspect", pid] -> handleClientReq (ReqInspect (T.pack pid))
++    ("dag" : dArgs) -> handleDag dArgs
++    ["pause", kind, sid] -> handleClientReq (ReqPause (T.pack kind) (T.pack sid))
++    ["reprioritize", kind, sid, prioStr] ->
++      case reads prioStr of
++        [(prio, "")] -> handleClientReq (ReqReprioritize (T.pack kind) (T.pack sid) prio)
++        _            -> putStrLn "Error: Invalid priority integer" >> exitFailure
++    ["edit-packet", eid, newPath] -> handleClientReq (ReqEditPacket (T.pack eid) newPath)
++    ["cancel", pid] -> handleClientReq (ReqCancel (T.pack pid))
++    ["supersede", oldId, repPath] -> handleClientReq (ReqSupersede (T.pack oldId) repPath)
++    ["set-mpl", mplStr] ->
++      case reads mplStr of
++        [(mpl, "")] -> handleClientReq (ReqSetMpl mpl)
++        _           -> putStrLn "Error: Invalid MPL integer" >> exitFailure
++    ("triage" : _) -> handleClientReq ReqTriageNext
++    ["drain"] -> handleClientReq ReqDrain
++    ["ping"] -> handleClientReq ReqPing
++
++    ("gate" : gArgs) -> delegateToTool "yamaarashi-v3-gate" gArgs
++    ("exec" : eArgs) -> delegateToTool "yamaarashi-exec" eArgs
++
++    (cmd : rest)
++      | cmd `elem` ["run", "campaign", "snapshot", "autoheal", "telemetry", "kanban"] ->
++          delegateToTool "yamaarashi-exec" (cmd : rest)
++      | otherwise -> do
++          putStrLn $ "Error: Unknown subcommand '" ++ cmd ++ "'"
++          putStrLn "Run 'yamaarashi --help' for available subcommands."
++          exitFailure
++
++handleStatus :: [String] -> IO ()
++handleStatus args = do
++  let wantJson = "--json" `elem` args
++      wantTree = "--tree" `elem` args
++  handleClientReq (ReqStatus wantJson wantTree)
++
++handleDag :: [String] -> IO ()
++handleDag args = do
++  let wantDot = "--dot" `elem` args
++  handleClientReq (ReqDag wantDot)
++
++handleClientReq :: ControlReq -> IO ()
++handleClientReq req = do
++  sockPath <- defaultControlSocketPath
++  res <- sendControlReq sockPath req
++  case res of
++    Left err -> do
++      TIO.putStrLn $ "Error: " <> err
++      exitFailure
++    Right resp -> case resp of
++      RespOk msg -> do
++        TIO.putStrLn msg
++        exitSuccess
++      RespStatus st -> do
++        TIO.putStrLn st
++        exitSuccess
++      RespDag dag -> do
++        TIO.putStrLn dag
++        exitSuccess
++      RespPong -> do
++        putStrLn "PONG"
++        exitSuccess
++      RespTriage Nothing -> do
++        putStrLn "No triage bundles pending in .yamaarashi/triage-inbox/"
++        exitSuccess
++      RespTriage (Just t) -> do
++        TIO.putStrLn t
++        exitSuccess
++      RespError err -> do
++        TIO.putStrLn $ "Error: " <> err
++        exitFailure
++
++handleDaemon :: [String] -> IO ()
++handleDaemon args = do
++  let cfg = parseDaemonArgs args defaultDaemonConfig
++  runDaemonServer cfg
++
++-- | Pure argument parser for yamaarashi daemon configuration.
++parseDaemonArgs :: [String] -> DaemonConfig -> DaemonConfig
++parseDaemonArgs [] cfg = cfg
++parseDaemonArgs ("--socket" : p : rest) cfg = parseDaemonArgs rest (cfg { dcSocketPath = Just p })
++parseDaemonArgs ("--db" : p : rest) cfg = parseDaemonArgs rest (cfg { dcDbPath = p })
++parseDaemonArgs ("--mpl" : nStr : rest) cfg =
++  case reads nStr of
++    [(n, "")] -> parseDaemonArgs rest (cfg { dcMplCap = n })
++    _         -> parseDaemonArgs rest cfg
++parseDaemonArgs ("--mode" : m : rest) cfg = parseDaemonArgs rest (cfg { dcMode = T.pack m })
++parseDaemonArgs ("--once" : rest) cfg = parseDaemonArgs rest (cfg { dcOnce = True })
++parseDaemonArgs ("--no-systemd" : rest) cfg = parseDaemonArgs rest (cfg { dcNoSystemd = True })
++parseDaemonArgs (_ : rest) cfg = parseDaemonArgs rest cfg
++
++delegateToTool :: String -> [String] -> IO ()
++delegateToTool tool args = do
++  selfPath <- getExecutablePath
++  let sibling = takeDirectory selfPath </> tool
++  siblingExists <- doesFileExist sibling
++  exePath <- if siblingExists
++    then pure sibling
++    else do
++      mPath <- findExecutable tool
++      case mPath of
++        Just p  -> pure p
++        Nothing -> pure tool
++  let procConf = P.proc exePath args
++  code <- P.runProcess procConf
++  exitWith code
++
++printHelp :: IO ()
++printHelp = do
++  putStrLn "Usage: yamaarashi <subcommand> [<args>]"
++  putStrLn ""
++  putStrLn "Unified CLI for the Yamaarashi autonomous workflow and daemon engine."
++  putStrLn ""
++  putStrLn "Subcommands:"
++  putStrLn "  daemon [--socket PATH] [--db PATH] [--mpl N] [--mode interactive|throughput] [--once] [--no-systemd]"
++  putStrLn "                              Run the detached AF_UNIX scheduler daemon"
++  putStrLn "  submit <path>               Submit a CampaignMatrix (.dhall) or TaskPacketV3 (.dhall/.yaml)"
++  putStrLn "  status [--tree] [--json]    Display live workDAG blackboard status"
++  putStrLn "  inspect <packet-id>         Inspect raw packet JSON spec and status"
++  putStrLn "  dag [--ascii|--dot]         Render live dependency DAG (ASCII tree or Graphviz DOT)"
++  putStrLn "  pause <kind> <id>           Pause execution of campaign, arc, or packet"
++  putStrLn "  reprioritize <kind> <id> <prio>"
++  putStrLn "                              Update priority of a workDAG node in-place"
++  putStrLn "  edit-packet <id> <path>     Edit a pending packet in-place (rejects running packets)"
++  putStrLn "  cancel <id>                 Cancel a running or pending packet and rollback worktree"
++  putStrLn "  supersede <old-id> <path>   Atomically cancel an obsolete packet with a replacement"
++  putStrLn "  set-mpl <n>                 Dynamically adjust worker multiprogramming level cap"
++  putStrLn "  triage [--next]             Inspect and pop pending failure digests from triage inbox"
++  putStrLn "  drain                       Stop spawning new workers and wait for active slots to exit"
++  putStrLn "  ping                        Ping the detached daemon over AF_UNIX socket"
++  putStrLn "  exec <args>                 Forward directly to yamaarashi-exec execution runner"
++  putStrLn "  gate <args>                 Forward directly to yamaarashi-v3-gate Schema V3 auditor"
++  putStrLn ""
++  putStrLn "Compatibility subcommands (delegated to 'yamaarashi exec'):"
++  putStrLn "  run [--allow-metered] <path>  Execute single task packet"
++  putStrLn "  campaign (unfold|run) <path>  Unfold and execute campaign matrix"
++  putStrLn "  snapshot <id> [...]           Reconcile workDAG packet snapshot"
++  putStrLn "  autoheal                      Run HLS autoheal pass on worktree"
++  putStrLn "  telemetry [<id>]              Display execution telemetry and PERT slack"
++  putStrLn "  kanban [<db-path>]            Display ASCII Kanban projection of task ledger"
 diff --git a/packages/yamaarashi/yamaarashi-flow/test/Spec.hs b/packages/yamaarashi/yamaarashi-flow/test/Spec.hs
-index 0ef5b37..a1c153b 100644
+index 0ef5b37..63112bc 100644
 --- a/packages/yamaarashi/yamaarashi-flow/test/Spec.hs
 +++ b/packages/yamaarashi/yamaarashi-flow/test/Spec.hs
 @@ -2,7 +2,9 @@
@@ -841,16 +812,17 @@ index 0ef5b37..a1c153b 100644
  
  main :: IO ()
  main = setLocaleEncoding utf8 >> defaultMain tests
-@@ -31,6 +42,8 @@ tests = testGroup "Yamaarashi Flow Scheduler"
+@@ -31,6 +42,9 @@ tests = testGroup "Yamaarashi Flow Scheduler"
    , testProperty "Kanban board: ASCII rendering formats columns with cards" prop_kanban_ascii_rendering
    , testProperty "Task ledger: direct-sqlite event append and ordered retrieval" prop_task_ledger_direct_sqlite
    , testProperty "Task ledger: database vacuum cleans up storage" prop_task_ledger_vacuum
 +  , testProperty "AF_UNIX daemon RPC roundtrip, live mutation, and immutable running rejection" prop_control_af_unix_roundtrip_and_lifecycle
 +  , testProperty "Pure DAG renderers produce ASCII tree and Graphviz DOT with semantic colors" prop_pure_dag_renderers
++  , testProperty "CLI daemon args parsing obeys options" prop_cli_parse_daemon_args
    ]
  
  -- | 3-step pipeline: nodeA -> nodeB -> nodeC
-@@ -256,3 +269,135 @@ prop_task_ledger_vacuum = property $ do
+@@ -256,3 +270,144 @@ prop_task_ledger_vacuum = property $ do
        readTaskEvents tmpFile taskId
    length res === 1
  
@@ -984,6 +956,15 @@ index 0ef5b37..a1c153b 100644
 +    case rDrain of
 +      Right (Ctl.RespOk _) -> pure ()
 +      _                    -> error "Expected RespOk on drain"
++
++prop_cli_parse_daemon_args :: Property
++prop_cli_parse_daemon_args = property $ do
++  mpl <- forAll $ Gen.int (Range.linear 1 64)
++  let cfg = Ctl.parseDaemonArgs ["--socket", "/tmp/sock", "--mpl", show mpl, "--once", "--no-systemd"] Ctl.defaultDaemonConfig
++  Ctl.dcSocketPath cfg === Just "/tmp/sock"
++  Ctl.dcMplCap cfg === mpl
++  Ctl.dcOnce cfg === True
++  Ctl.dcNoSystemd cfg === True
 +
 +
 diff --git a/packages/yamaarashi/yamaarashi-flow/yamaarashi-flow.cabal b/packages/yamaarashi/yamaarashi-flow/yamaarashi-flow.cabal
