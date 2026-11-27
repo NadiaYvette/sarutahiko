@@ -16,6 +16,7 @@
 module Utai.Client
   ( -- * Endpoint Dispatch
     callOpenAI
+  , callOpenAIWithMeta
   , callOpenAIWithTimeout
   , callOpenAIWithFallback
 
@@ -23,6 +24,8 @@ module Utai.Client
   , runModelAPIOpenAI
   ) where
 
+import Control.Exception (SomeException, catch, finally)
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -30,8 +33,11 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
 import Effectful
 import Effectful.Dispatch.Dynamic (interpret)
+import System.Directory (getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode (..))
+import System.IO (hClose, openBinaryTempFile)
 import System.Process.Typed (byteStringInput, proc, readProcess, setStdin)
+import Text.Read (readMaybe)
 
 import Sarutahiko.Effect.ModelAPI
 import Sarutahiko.Effect.Stepper (unfoldStepper)
@@ -43,15 +49,23 @@ import Utai.Wire (decodeChatCompletionResp, encodeChatCompletionReq)
 callOpenAI :: ProviderProfile -> CompletionReq -> IO (Either Text CompletionResp)
 callOpenAI = callOpenAIWithTimeout 60 10
 
--- | Call an OpenAI-compatible endpoint with explicit max execution and connect timeouts.
-callOpenAIWithTimeout :: Int -> Int -> ProviderProfile -> CompletionReq -> IO (Either Text CompletionResp)
-callOpenAIWithTimeout maxSec connectSec profile req = do
+-- | Call an OpenAI-compatible endpoint returning both the parsed response and rate limit metadata.
+callOpenAIWithMeta :: ProviderProfile -> CompletionReq -> IO (Either Text CompletionResp, RateLimitMeta)
+callOpenAIWithMeta = callOpenAIWithMetaAndTimeout 60 10
+
+-- | Call an OpenAI-compatible endpoint with explicit max execution and connect timeouts, capturing headers.
+callOpenAIWithMetaAndTimeout :: Int -> Int -> ProviderProfile -> CompletionReq -> IO (Either Text CompletionResp, RateLimitMeta)
+callOpenAIWithMetaAndTimeout maxSec connectSec profile req = do
+  tmpDir <- getTemporaryDirectory
+  (headerFile, headerHandle) <- openBinaryTempFile tmpDir "utai-headers.txt"
+  hClose headerHandle
   let url = T.unpack (profileBaseUrl profile <> "/chat/completions")
       authHeader = "Authorization: Bearer " <> T.unpack (profileApiKey profile)
       bodyBytes = encodeChatCompletionReq req
       args =
         [ "-s"
         , "-S"
+        , "-D", headerFile
         , "--connect-timeout", show connectSec
         , "--max-time", show maxSec
         , "-X", "POST"
@@ -62,19 +76,53 @@ callOpenAIWithTimeout maxSec connectSec profile req = do
         ]
       p = setStdin (byteStringInput (BSL.fromStrict bodyBytes)) (proc "curl" args)
 
-  (code, outBs, errBs) <- readProcess p
-  case code of
-    ExitFailure c -> do
-      let errTxt = TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict errBs)
-      pure $ Left $ "curl failed with exit code " <> T.pack (show c) <> ": " <> errTxt
-    ExitSuccess -> do
-      let outStrict = BSL.toStrict outBs
-      case decodeChatCompletionResp outStrict of
-        Left parseErr ->
-          pure $ Left $ "Failed to parse completion JSON (" <> parseErr <> "): "
-                     <> TE.decodeUtf8With TEE.lenientDecode outStrict
-        Right resp ->
-          pure $ Right resp
+  res <- (do
+    (code, outBs, errBs) <- readProcess p
+    headerText <- (TE.decodeUtf8With TEE.lenientDecode <$> BS.readFile headerFile) `catch` (\(_ :: SomeException) -> pure "")
+    let meta = parseRateLimitHeaders (T.lines headerText)
+    case code of
+      ExitFailure c -> do
+        let errTxt = TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict errBs)
+        pure (Left ("curl failed with exit code " <> T.pack (show c) <> ": " <> errTxt), meta)
+      ExitSuccess -> do
+        let outStrict = BSL.toStrict outBs
+        case decodeChatCompletionResp outStrict of
+          Left parseErr ->
+            pure (Left ("Failed to parse completion JSON (" <> parseErr <> "): " <> TE.decodeUtf8With TEE.lenientDecode outStrict), meta)
+          Right resp ->
+            pure (Right resp, meta)
+    ) `finally` (removeFile headerFile `catch` (\(_ :: SomeException) -> pure ()))
+  pure res
+
+-- | Parse HTTP response headers for passive quota and rate limit lease tracking.
+parseRateLimitHeaders :: [Text] -> RateLimitMeta
+parseRateLimitHeaders ls = foldl' parseHeaderLine mempty ls
+  where
+    parseHeaderLine acc line =
+      let lower = T.toLower (T.strip line)
+      in if "retry-after:" `T.isPrefixOf` lower
+           then
+             let val = T.strip (T.drop (T.length "retry-after:") line)
+             in acc { rlRetryAfterSec = readMaybe (T.unpack val) }
+           else if "x-ratelimit-remaining-requests:" `T.isPrefixOf` lower || "x-ratelimit-remaining:" `T.isPrefixOf` lower
+             then
+               let colonIdx = case T.findIndex (== ':') line of
+                     Just i -> i + 1
+                     Nothing -> 0
+                   val = T.strip (T.drop colonIdx line)
+               in acc { rlRemainingReq = readMaybe (T.unpack val) }
+             else if "x-ratelimit-reset:" `T.isPrefixOf` lower || "x-ratelimit-reset-requests:" `T.isPrefixOf` lower
+               then
+                 let colonIdx = case T.findIndex (== ':') line of
+                       Just i -> i + 1
+                       Nothing -> 0
+                     val = T.strip (T.drop colonIdx line)
+                 in acc { rlResetHeader = Just val }
+               else acc
+
+-- | Call an OpenAI-compatible endpoint with explicit max execution and connect timeouts.
+callOpenAIWithTimeout :: Int -> Int -> ProviderProfile -> CompletionReq -> IO (Either Text CompletionResp)
+callOpenAIWithTimeout maxSec connectSec profile req = fst <$> callOpenAIWithMetaAndTimeout maxSec connectSec profile req
 
 -- | Call with deterministic fallback cascades across multiple provider profiles.
 callOpenAIWithFallback :: [ProviderProfile] -> CompletionReq -> IO (Either Text CompletionResp)

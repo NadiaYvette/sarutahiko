@@ -19,12 +19,34 @@ module Utai.Types
   , omnirouteProfile
   , opencodeProfile
   , kaggleProfile
+  , aiStudioProfile
+
+    -- * Rate Limiting & Passive Leases
+  , RateLimitMeta (..)
   ) where
 
+import Control.Applicative ((<|>))
 import Data.Text (Text)
 import GHC.Generics (Generic)
 
 import Sarutahiko.Effect.ModelAPI
+
+-- | Passive rate limit metadata extracted from HTTP response headers.
+data RateLimitMeta = RateLimitMeta
+  { rlRetryAfterSec :: !(Maybe Int)
+  , rlRemainingReq  :: !(Maybe Int)
+  , rlResetHeader   :: !(Maybe Text)
+  } deriving stock (Eq, Show, Generic)
+
+instance Semigroup RateLimitMeta where
+  r1 <> r2 = RateLimitMeta
+    { rlRetryAfterSec = rlRetryAfterSec r2 <|> rlRetryAfterSec r1
+    , rlRemainingReq  = rlRemainingReq r2 <|> rlRemainingReq r1
+    , rlResetHeader   = rlResetHeader r2 <|> rlResetHeader r1
+    }
+
+instance Monoid RateLimitMeta where
+  mempty = RateLimitMeta Nothing Nothing Nothing
 
 -- | Provider profile configuration.
 data ProviderProfile = ProviderProfile
@@ -62,6 +84,18 @@ opencodeProfile = ProviderProfile
       [ "opencode/space-bunny-free"
       , "opencode/ling-3.0-flash-fin-free"
       , "opencode/nemotron-3.5-lightning-free"
+      ]
+  }
+
+-- | Google AI Studio direct provider (OpenAI-compatible endpoint)
+-- Reading GEMINI_API_KEY with base URL https://generativelanguage.googleapis.com/v1beta/openai
+aiStudioProfile :: Text -> ProviderProfile
+aiStudioProfile apiKey = ProviderProfile
+  { profileName    = "ai-studio"
+  , profileBaseUrl = "https://generativelanguage.googleapis.com/v1beta/openai"
+  , profileApiKey  = apiKey
+  , profileModels  =
+      [ "gemini-3.8-flash"
       ]
   }
 

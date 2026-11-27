@@ -28,6 +28,7 @@ type GovReport struct {
 	MemTotalKb     int64      `json:"memTotalKb"`
 	MemAvailableKb int64      `json:"memAvailableKb"`
 	Pswpout        int64      `json:"pswpout"`
+	PswpoutDelta   int64      `json:"pswpoutDelta"`
 	PsiSomeAvg10   float64    `json:"psiSomeAvg10"`
 	PsiFullAvg10   float64    `json:"psiFullAvg10"`
 	AllowedCPUs    string     `json:"allowedCpus"`
@@ -170,18 +171,24 @@ func main() {
 	jsonFlag := flag.Bool("json", false, "Output results as formatted JSON")
 	flag.Parse()
 
-	// 1. Initial snapshot of interrupts
+	// 1. Initial snapshot of interrupts and swap-out counters
 	irq0, err := parseInterrupts()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: failed to read /proc/interrupts: %v\n", err)
 	}
+	pswpoutStart, _ := readPswpout()
 
 	time.Sleep(*window)
 
-	// 2. Second snapshot of interrupts
+	// 2. Second snapshot of interrupts and swap-out counters
 	irq1, err := parseInterrupts()
 	if err != nil && irq0 != nil {
 		irq1 = irq0
+	}
+	pswpoutEnd, _ := readPswpout()
+	pswpoutDelta := pswpoutEnd - pswpoutStart
+	if pswpoutDelta < 0 {
+		pswpoutDelta = 0
 	}
 
 	// 3. Compute IRQ deltas per CPU
@@ -205,14 +212,26 @@ func main() {
 	// 4. Memory and PSI metrics
 	some10, full10, _ := readPsiMemory()
 	totalKb, availKb, _ := readMemInfo()
-	pswpout, _ := readPswpout()
 
 	pause := false
-	pauseReason := ""
+	var pauseReasons []string
 	if some10 > *psiThreshold {
 		pause = true
-		pauseReason = fmt.Sprintf("PSI memory pressure high (some avg10 = %.2f > %.2f)", some10, *psiThreshold)
+		pauseReasons = append(pauseReasons, fmt.Sprintf("PSI memory pressure high (some avg10 = %.2f > %.2f)", some10, *psiThreshold))
 	}
+	if full10 > 1.0 {
+		pause = true
+		pauseReasons = append(pauseReasons, fmt.Sprintf("PSI memory full pressure high (full avg10 = %.2f > 1.0)", full10))
+	}
+	if availKb < 8*1024*1024 {
+		pause = true
+		pauseReasons = append(pauseReasons, fmt.Sprintf("available memory low (%d MiB < 8192 MiB)", availKb/1024))
+	}
+	if pswpoutDelta > 0 {
+		pause = true
+		pauseReasons = append(pauseReasons, fmt.Sprintf("swap-out activity detected (pswpout delta = %d)", pswpoutDelta))
+	}
+	pauseReason := strings.Join(pauseReasons, "; ")
 
 	// Calculate MPL (Max Parallelism Level)
 	// Base on available memory (e.g., 3.5GB per concurrent compiler worker) and total cores
@@ -277,7 +296,8 @@ func main() {
 		PauseReason:    pauseReason,
 		MemTotalKb:     totalKb,
 		MemAvailableKb: availKb,
-		Pswpout:        pswpout,
+		Pswpout:        pswpoutEnd,
+		PswpoutDelta:   pswpoutDelta,
 		PsiSomeAvg10:   some10,
 		PsiFullAvg10:   full10,
 		AllowedCPUs:    allowedFormatted,

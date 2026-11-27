@@ -412,6 +412,58 @@ func enforceV3(pkt *PacketV3, dir, baseRef string, timeout time.Duration) []Gate
 				}
 			}
 		}
+		// Also scan newly added untracked .hs/.sh/.md files from files (not just git diff -U0)
+		diffScanned := make(map[string]bool)
+		for _, line := range strings.Split(diffText, "\n") {
+			if strings.HasPrefix(line, "+++ b/") {
+				diffScanned[strings.TrimPrefix(line, "+++ b/")] = true
+			}
+		}
+		for _, f := range files {
+			if diffScanned[f] {
+				continue
+			}
+			full := filepath.Join(dir, f)
+			data, err := os.ReadFile(full)
+			if err != nil {
+				continue
+			}
+			content := string(data)
+			switch filepath.Ext(f) {
+			case ".hs":
+				for _, line := range strings.Split(content, "\n") {
+					trimmed := strings.TrimSpace(line)
+					if strings.HasPrefix(trimmed, "--") || strings.Contains(line, "audit:allow-stub(") {
+						continue
+					}
+					for _, re := range v3StubHsRes {
+						if re.MatchString(trimmed) {
+							findings = append(findings, fmt.Sprintf("%s: stub %q", f, trimmed))
+							break
+						}
+					}
+				}
+			case ".sh":
+				for _, line := range strings.Split(content, "\n") {
+					if strings.Contains(line, "audit:allow-stub(") {
+						continue
+					}
+					for _, re := range v3VacuousRes {
+						if re.MatchString(line) {
+							findings = append(findings, fmt.Sprintf("%s: vacuous gate %q", f, strings.TrimSpace(line)))
+							break
+						}
+					}
+				}
+			case ".md":
+				for _, line := range strings.Split(content, "\n") {
+					if strings.Contains(line, "$(date") || strings.Contains(line, "$(git") {
+						findings = append(findings, fmt.Sprintf("%s: unexpanded shell template", f))
+						break
+					}
+				}
+			}
+		}
 		if len(findings) > 0 {
 			out = append(out, GateVerdict{
 				Gate: "anti-stub-and-vacuous", Status: "FAIL", Code: "STUB_OR_FABRICATION_REJECT",
@@ -541,7 +593,7 @@ afterRepoVerify:
 
 	// 6. Sosa Mutation Adroitness Gate (GETTIER_PASS_REJECT)
 	if vc.MutationSampleCount > 0 {
-		out = append(out, runMutationAdroitness(pkt, dir, timeout))
+		out = append(out, runMutationAdroitness(pkt, dir, files, timeout))
 	}
 
 	return out
@@ -635,22 +687,25 @@ func runMutationAdroitnessWithMutants(pkt *PacketV3, dir string, mutants []LineM
 		if m.LineIdx >= len(lines) {
 			continue
 		}
-		origLine := lines[m.LineIdx]
+		origContent := data
 		lines[m.LineIdx] = m.NewText
-		_ = os.WriteFile(full, []byte(strings.Join(lines, "\n")), 0644)
-
-		var rc int
-		if strings.ContainsAny(pkt.Verification.RequiredRepoVerify, "&|;><") {
-			_, rc, _ = runPgid(dir, timeout, "sh", "-c", pkt.Verification.RequiredRepoVerify)
-		} else {
-			fields := strings.Fields(pkt.Verification.RequiredRepoVerify)
-			if len(fields) > 0 {
-				_, rc, _ = runPgid(dir, timeout, fields[0], fields[1:]...)
-			}
+		if err := os.WriteFile(full, []byte(strings.Join(lines, "\n")), 0644); err != nil {
+			continue
 		}
 
-		lines[m.LineIdx] = origLine
-		_ = os.WriteFile(full, []byte(strings.Join(lines, "\n")), 0644)
+		rc := func() int {
+			defer os.WriteFile(full, origContent, 0644)
+			var r int
+			if strings.ContainsAny(pkt.Verification.RequiredRepoVerify, "&|;><") {
+				_, r, _ = runPgid(dir, timeout, "sh", "-c", pkt.Verification.RequiredRepoVerify)
+			} else {
+				fields := strings.Fields(pkt.Verification.RequiredRepoVerify)
+				if len(fields) > 0 {
+					_, r, _ = runPgid(dir, timeout, fields[0], fields[1:]...)
+				}
+			}
+			return r
+		}()
 
 		if rc != 0 {
 			killed++
@@ -674,12 +729,8 @@ func runMutationAdroitnessWithMutants(pkt *PacketV3, dir string, mutants []LineM
 	}
 }
 
-func runMutationAdroitness(pkt *PacketV3, dir string, timeout time.Duration) GateVerdict {
-	touched, _, err := getTouched(dir, "HEAD~1")
-	if err != nil || len(touched) == 0 {
-		touched, _, _ = getTouched(dir, "HEAD")
-	}
-	mutants := generateLineMutants(dir, touched, pkt.Verification.MutationSampleCount)
+func runMutationAdroitness(pkt *PacketV3, dir string, files []string, timeout time.Duration) GateVerdict {
+	mutants := generateLineMutants(dir, files, pkt.Verification.MutationSampleCount)
 	return runMutationAdroitnessWithMutants(pkt, dir, mutants, timeout)
 }
 

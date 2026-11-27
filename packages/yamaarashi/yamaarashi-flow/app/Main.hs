@@ -29,7 +29,7 @@ import System.Directory
   , removeFile
   )
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
-import System.Environment (getArgs, getEnvironment)
+import System.Environment (getArgs, getEnvironment, lookupEnv)
 import System.Exit (exitFailure, exitSuccess)
 import System.FilePath (takeBaseName, takeDirectory, takeFileName, (</>))
 import System.Process.Typed
@@ -400,7 +400,6 @@ printHelp = do
   putStrLn "Execution Engines (set in packet via 'executor:'):"
   putStrLn "  executor: sarutahiko In-tree autonomous agent core (Phase 5 self-hosting)."
   putStrLn "  executor: utai       Direct zero-cost model invocation via Utai native client (reliable, fast)."
-  putStrLn "  executor: agy        Delegates turn execution to Antigravity CLI print mode (fast, robust)."
   putStrLn "  executor: hermes     Delegates turn execution to a spawned Hermes leaf worker."
   putStrLn "  executor: yaegi      Runs scripts/tasks/<id>.go via Yaegi Go interpreter (type-safe, zero build)."
   putStrLn "  executor: go         Alias for yaegi executor."
@@ -998,7 +997,7 @@ executeTaskStep wtDir packet dbPath mRepairPrompt attempt = do
         "hermes" ->
           runHermesStep wtDir packet dbPath mRepairPrompt attempt
         "agy" ->
-          runAgyStep wtDir packet dbPath mRepairPrompt attempt
+          pure (Left "Executor 'agy' is prohibited (consumer OAuth ToS boundary); use 'utai' with OmniRoute or explicit GEMINI_API_KEY.")
         "auto" ->
           if goExists
             then runYaegiStep (packetAllowMetered packet) wtDir customGoScript
@@ -1006,7 +1005,7 @@ executeTaskStep wtDir packet dbPath mRepairPrompt attempt = do
               then runScriptStep (packetAllowMetered packet) wtDir customShScript
               else runUtaiStep wtDir packet dbPath mRepairPrompt attempt
         other ->
-          pure (Left $ "Unknown executor: " <> other <> " (expected 'sarutahiko', 'utai', 'agy', 'hermes', 'script', 'yaegi', 'go', or 'auto')")
+          pure (Left $ "Unknown executor: " <> other <> " (expected 'sarutahiko', 'utai', 'hermes', 'script', 'yaegi', 'go', or 'auto')")
 
 -- | Delegate task execution directly to in-tree Sarutahiko autonomous agent core.
 runSarutahikoStep :: FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either Text Text)
@@ -1491,63 +1490,6 @@ runYaegiStep allowMetered wtDir scriptPath = do
               pure (Left $ "Yaegi script " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> errText)
         Nothing -> pure (Left "Go executor requested, but neither 'go' nor 'yaegi' was found in PATH.")
 
--- | Delegate task execution to Antigravity CLI in non-interactive print mode.
-runAgyStep :: FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either Text Text)
-runAgyStep wtDir packet dbPath mRepairPrompt attempt = do
-  mAgy <- findExecutable "agy"
-  case mAgy of
-    Nothing -> pure (Left "Agy executor requested, but 'agy' executable was not found in PATH.")
-    Just agyBin -> do
-      workerEnv <- buildWorkerEnv (packetAllowMetered packet)
-      let tId = packetId packet
-          promptFile = wtDir </> ".worker-task-prompt.md"
-          promptContent = case mRepairPrompt of
-            Just rp -> rp
-            Nothing -> buildWorkerPrompt packet
-          budgetSec = maybe 600 id (packetRunBudget packet)
-          budgetStr = show budgetSec ++ "s"
-          logDir = takeDirectory dbPath </> "logs"
-          attemptSuffix = if attempt > 1 then "-attempt" ++ show attempt else ""
-          workerLogFile = logDir </> (T.unpack tId ++ "-agy" ++ attemptSuffix ++ ".log")
-
-      createDirectoryIfMissing True logDir
-      TIO.writeFile promptFile promptContent
-      logEvent dbPath tId "AGY_SPAWNED" ("Prompt written to " <> T.pack promptFile <> " (attempt " <> T.pack (show attempt) <> ")")
-      putStrLn $ "=== [yamaarashi-exec] Spawning Agy leaf worker (attempt " ++ show attempt ++ ") in: " ++ wtDir ++ " ==="
-      putStrLn $ "=== [yamaarashi-exec] Log destination: " ++ workerLogFile ++ " ==="
-
-      let normalizeAgyModel "flash_lite" = "gemini-3.8-flash-low"
-          normalizeAgyModel "flash"      = "gemini-3.8-flash-medium"
-          normalizeAgyModel m            = T.unpack m
-          modelArgs = case packetModel packet of
-            Just m | not (T.null m) -> ["--model", normalizeAgyModel m]
-            _                       -> ["--model", "gemini-3.8-flash-low"]
-          cmdArgs =
-            [ "-p", T.unpack promptContent
-            , "--dangerously-skip-permissions"
-            , "--print-timeout", budgetStr
-            ] ++ modelArgs
-
-      putStrLn $ "=== [yamaarashi-exec] Running: " ++ agyBin ++ " -p <prompt> --dangerously-skip-permissions --print-timeout " ++ budgetStr ++ " " ++ unwords modelArgs ++ " ==="
-      mRes <- timeout ((budgetSec + 30) * 1000000) $ do
-        (exitCode, outBs, errBs) <- readProcess (setEnv workerEnv (setWorkingDir wtDir (proc agyBin cmdArgs)))
-        BSL.writeFile workerLogFile (BSL.concat [outBs, "\n--- STDERR ---\n", errBs])
-        pure exitCode
-
-      case mRes of
-        Nothing -> do
-          let errMsg = "Agy execution timed out after " ++ show budgetSec ++ " seconds."
-          logEvent dbPath tId "AGY_TIMEOUT" (T.pack errMsg)
-          pure (Left $ T.pack errMsg)
-        Just ExitSuccess -> do
-          logEvent dbPath tId "AGY_SUCCEEDED" ("Agy task execution exited with code 0 (attempt " <> T.pack (show attempt) <> ")")
-          putStrLn "=== [yamaarashi-exec] Agy leaf worker completed successfully ==="
-          pure (Right "agy")
-        Just (ExitFailure code) -> do
-          let errMsg = "Agy execution failed with exit code " ++ show code ++ " (see " ++ workerLogFile ++ ")"
-          logEvent dbPath tId "AGY_FAILED" (T.pack errMsg)
-          pure (Left $ T.pack errMsg)
-
 -- | Delegate task execution to a spawned Hermes leaf worker agent.
 runHermesStep :: FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either Text Text)
 runHermesStep wtDir packet dbPath mRepairPrompt attempt = do
@@ -1803,19 +1745,19 @@ runVerificationGate wtDir packet = do
                           mV3Gate <- findExecutable "yamaarashi-v3-gate"
                           case mV3Gate of
                             Just v3Bin -> do
-                              let mGitStrat = packetGitStrategy packet
-                                  baseRefStr = case mGitStrat of
-                                    Just (TopicBranch _ b _) -> T.unpack b
-                                    _ -> "master"
-                              runGateCmd wtDir gateSec v3Bin ["-packet", pPath, "-workdir", wtDir, "-base-ref", baseRefStr]
-                            Nothing -> pure (Right ())
+                              runGateCmd wtDir gateSec v3Bin ["-packet", pPath, "-workdir", wtDir, "-base-ref", "HEAD"]
+                            Nothing -> pure (Left "VACUOUS_GATE_REJECT: yamaarashi-v3-gate binary not found on PATH")
                         _ -> pure (Right ())
 
 -- | Execute a verification command and capture its output on failure with a hard 180s timeout.
 runGateCmd :: FilePath -> Int -> String -> [String] -> IO (Either Text ())
 runGateCmd workDir timeoutSec cmd rawArgs = do
-  let args = if cmd == "cabal" && not (any (`elem` rawArgs) ["-j", "--jobs"])
-               then rawArgs ++ ["-j20", "--semaphore"]
+  mJobsEnv <- lookupEnv "YAMAARASHI_CABAL_JOBS"
+  let cabalJobs = case mJobsEnv of
+        Just j | not (null j) -> ["-j" ++ j]
+        _                     -> ["-j10"]
+      args = if cmd == "cabal" && not (any (`elem` rawArgs) ["-j", "--jobs"])
+               then rawArgs ++ cabalJobs
                else rawArgs
   mRes <- timeout (timeoutSec * 1000000) $ readProcess (setWorkingDir workDir (proc cmd args))
   case mRes of
@@ -1876,11 +1818,6 @@ createGitCommit wtDir packet actualExecutor = do
           let m = case packetModel packet of
                 Just mdl -> "Hermes Agent (" <> mdl <> ")"
                 Nothing  -> "Hermes Agent"
-          in "Assisted-by: " <> m <> "\nOrchestrated-by: Antigravity (Google DeepMind / Gemini 3.8 Flash)\n"
-        "agy" ->
-          let m = case packetModel packet of
-                Just mdl -> "Antigravity CLI (" <> mdl <> ")"
-                Nothing  -> "Antigravity CLI (Gemini 3.8 Flash)"
           in "Assisted-by: " <> m <> "\nOrchestrated-by: Antigravity (Google DeepMind / Gemini 3.8 Flash)\n"
         _ ->
           "Assisted-by: Antigravity (Google DeepMind / Gemini 3.8 Flash)\n"
