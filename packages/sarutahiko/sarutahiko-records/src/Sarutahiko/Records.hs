@@ -1,4 +1,5 @@
 {-# LANGUAGE ExplicitNamespaces #-}
+{-# OPTIONS_GHC -Wno-pattern-namespace-specifier #-}
 {-# LANGUAGE PatternSynonyms #-}
 
 -- |

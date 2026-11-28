@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -Wno-pattern-namespace-specifier #-}
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DerivingStrategies #-}
