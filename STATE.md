@@ -8,9 +8,9 @@ Reset Rule: Fresh sessions read `PLAN.md` for roadmap invariants and this file f
 
 ## 1. Operational Metadata
 
-* **Timestamp:** 2026-11-29T01:34:00+01:00
+* **Timestamp:** 2026-11-29T18:15:00+01:00
 * **Git Branch:** `master`
-* **HEAD Commit:** `2414136` (*Q02 Wiring Finish: Real Worker Dispatch, P0 Priority Polarity, Full-DAG Status, and Passive Lease Parking*)
+* **HEAD Commit:** `8e304bb` (*Q02 Closing Seal: FK-Safe Arc Upsert, Matrix Leaf Materialization, Cgroup Scope Cage, Utai->Lease Feedback, and Cancel/Wake Hardening*)
 * **Toolchain:** GHC 9.12.2 / Cabal 3.18.1.0, `GHC2024`, zero warnings (`-Wall -Werror`)
 * **Worktree Health:** Clean
 
@@ -18,19 +18,23 @@ Reset Rule: Fresh sessions read `PLAN.md` for roadmap invariants and this file f
 
 ## 2. Recent Completed Actions
 
-1. **Executed Task Packet `TP-YAMA-Q02-005` (`2414136`):**
-   - **Daemon Store & Priority Polarity (`Store.hs`):** Fixed priority polarity in `nextReadyPackets` to sort ascending `(cPrio, aPrio, prPriority, prPertMostLikely, prPacketId)` matching Schema V3 (P0 highest priority); enforced arc-level `arDependsOn` dependency gating; exported `listAllPackets` and `setPacketPid`; hardened SQLite concurrency by setting `PRAGMA busy_timeout=10000;` on connection open and `PRAGMA journal_mode=WAL;` / `PRAGMA synchronous=NORMAL;` in `initDaemonStore`.
-   - **Provider Leases & Fallback Metadata (`Lease.hs` & `Utai.Client`):** Matched `"ai-studio"` alongside `"ai_studio"` and `"gemini"` in `recordRateLimitMeta`; implemented and exported `callOpenAIWithFallbackMeta` in `Utai.Client` preserving the last non-empty `RateLimitMeta`.
-   - **Real Worker Dispatch & Control Plane (`Control.hs`):**
-     * Added `dcWorkerCmd :: !(Maybe FilePath)` to `DaemonConfig` and CLI flag `--worker-cmd`.
-     * Replaced placeholder stub in `spawnWorkerSlot` with real worker process group execution (`P.setCreateGroup True`, `P.setStderr P.byteStringOutput`), tracked OS PID via `setPacketPid`, and recorded failure triage digests into `.yamaarashi/triage-inbox/<id>.json`.
-     * Wired `ReqCancel` to signal PGID with `sigTERM` and escalated `sigKILL` after 3s.
-     * Wired `ReqSubmit` to decode real `.dhall`/`.yaml` packets via `PacketCodec.decodePacketResilient` and campaign matrices via `loadCampaignMatrix`, enforcing `detectCycles` before committing.
-     * Updated `ReqStatus` and `ReqDag` to query `Store.listAllPackets` so all node states render.
-     * Wired `schedulerDispatchLoop` to check provider leases and execute graceful parking or idle shutdown.
-   - **Redundant Patch Pruning:** Removed obsolete patch bundles `scripts/tasks/TP-YAMA-Q02-{002,003,004}.patch`.
-   - **End-to-End Test Suite:** Added `prop_control_daemon_worker_execution` to `packages/yamaarashi/yamaarashi-flow/test/Spec.hs` testing worker execution, failure quarantine, triage inbox digests, and status rendering.
-   - **Verification Gates:** Verified 100% pass across `cabal v2-build --ghc-options=-Werror`, `cabal v2-test utai yamaarashi yamaarashi-flow` (77/77 tests passing), and `yamaarashi-v3-gate` with 100% frozen gate, anti-stub, and Sosa mutation adroitness (4/5 kill ratio). Fast-forward merged to `master` and archived packet to `plans/tier2-yamaarashi/completed/TP-YAMA-Q02-005.dhall`.
+1. **Executed Task Packet `TP-YAMA-Q02-006` (`8e304bb`):**
+   - **FK-Safe Arc Upsert (`Store.hs`):** In `submitPacket`, auto-upserts parent campaign and arc records using `INSERT OR IGNORE` inside `BEGIN IMMEDIATE TRANSACTION;` so packets with explicit or custom `arcId` values succeed unconditionally under SQLite `PRAGMA foreign_keys=ON;`.
+   - **Systemd Cgroup Scope Wrapper (`Bwrap.hs`):** Implemented and exported `buildSystemdScopeWrapper :: BwrapConfig -> [String] -> [String]` wrapping commands with `--user --scope --quiet --slice=builds.slice -p MemoryHigh=... -p MemorySwapMax=0` and cgroup v2 `AllowedCPUs` constraint without blocking repository worktree access.
+   - **Campaign Matrix Leaf Materialization & Fast Wake (`Control.hs`):**
+     * In `ReqSubmit` (`loadCampaignMatrix` branch): materialized unfolded leaf packets into `<repoRoot>/.yamaarashi/campaign-packets/<matrixId>/<ulpId>.{dhall,yaml}` and populated `prPacketPath` and `prRepoDir` in `PacketRecord`.
+     * Threaded `cpus` and `tmpDir` from `AdmitSlot` into `spawnWorkerSlot`, propagating `TMPDIR = tmpDir` and wrapping `yamaarashi-exec` workers with `buildSystemdScopeWrapper` via `systemd-run` when not `dcNoSystemd`.
+     * Fixed `ReqCancel` race in `forkFinally`: checks `prState` for `StateCanceled` / `StateSuperseded` to preserve terminal canceled status with zero triage digest created.
+     * Replaced polling delay with `void (timeout 2000000 (takeMVar wakeSignal))` in `schedulerDispatchLoop` for instantaneous wake on packet submit, drain, reprioritize, or set-mpl.
+     * Bracketed `socketListenerLoop` fork with `killThread` in `runDaemonServer` to prevent leaked accept threads on shutdown.
+   - **Utai-to-Lease Feedback Loop & Bubblewrap Jail (`app/Main.hs`):**
+     * In `runUtaiStep`: switched to `callOpenAIWithFallbackMeta`, ensuring `Store.initDaemonStore` and persisting rate-limit telemetry into `provider_leases` via `Lease.recordRateLimitMeta`.
+     * In `runScriptStep` / `runYaegiStep`: wrapped script execution inside `Bwrap.runInBwrapCage` bound to worktree directory when `YAMAARASHI_BWRAP=1` is set.
+     * Made lease table self-healing and idempotent across `Lease.hs` (`recordRateLimitMeta`, `setManualResumeAt`, `listLeases`).
+   - **Regression Test Coverage:**
+     * `yamaarashi/test/Spec.hs`: added `prop_store_custom_arc_fk_safe` and `prop_bwrap_systemd_scope_wrapper`.
+     * `yamaarashi-flow/test/Spec.hs`: verified explicit `arcId` submission, and added `prop_control_cancel_preserves_canceled` with 5 property tests.
+   - **Verification & Reinstallation:** Verified 100% pass across `cabal v2-build --ghc-options=-Werror`, `cabal v2-test utai yamaarashi yamaarashi-flow` (80/80 tests passing), and `yamaarashi-v3-gate` with frozen gate and anti-stub checks passing cleanly. Fast-forward merged to `master`, archived packet to `plans/tier2-yamaarashi/completed/TP-YAMA-Q02-006.dhall`, and reinstalled `~/.local/bin/{yamaarashi,yamaarashi-exec}`.
 
 1. **Implemented Kagami-Ita (鏡板) Token Accounting Substrate & Parallelised Test Suites (`638f705`):**
    - Implemented `Sarutahiko.Observability.TokenLedger`: turn token breakdown, cumulative counters, cache hit ratio calculation, and budget alarms.
