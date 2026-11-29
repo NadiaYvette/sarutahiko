@@ -1,5 +1,5 @@
 {-# LANGUAGE ExplicitNamespaces #-}
-{-# OPTIONS_GHC -Wno-pattern-namespace-specifier #-}
+{-# OPTIONS_GHC -Wno-unrecognised-warning-flags -Wno-pattern-namespace-specifier #-}
 {-# LANGUAGE PatternSynonyms #-}
 
 -- |

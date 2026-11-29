@@ -54,7 +54,9 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import qualified Data.Text.Encoding.Error as TEE
 import qualified Data.Text.IO as TIO
+import Data.Time.Clock (getCurrentTime)
 import GHC.Generics (Generic)
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import qualified Network.Socket as Socket
@@ -75,39 +77,66 @@ import System.Posix.Signals
   ( Handler (Catch, Ignore)
   , installHandler
   , sigINT
+  , sigKILL
   , sigPIPE
   , sigTERM
+  , signalProcessGroup
   )
+import System.Posix.Types (CPid (..))
 import System.Posix.User (getEffectiveUserID)
 import qualified System.Process.Typed as P
 
+import Yamaarashi.Campaign.Unfold
+  ( CampaignArc (..)
+  , CampaignMatrix (..)
+  , UnfoldedLeafPacket (..)
+  , loadCampaignMatrix
+  , unfoldCampaignMatrix
+  )
 import Yamaarashi.Daemon.Lease
-  ( recordTriageDigest
+  ( ParkPlan (..)
+  , armOneShotWakeup
+  , listLeases
+  , planGracefulPark
+  , recordTriageDigest
   )
 import Yamaarashi.Daemon.PowerAndWAL
   ( pollBatteryState
   )
 import Yamaarashi.Daemon.Store
-  ( NodeState (..)
+  ( ArcRecord (..)
+  , CampaignRecord (..)
+  , NodeState (..)
   , PacketRecord (..)
   , cancelOrSupersedePacket
   , editPendingPacket
   , getPacket
   , initDaemonStore
+  , listAllPackets
   , nextReadyPackets
   , nodeStateToText
   , pauseNode
   , reprioritizeNode
+  , setPacketPid
   , setPacketState
+  , submitCampaignMatrix
   , submitPacket
+  )
+import Yamaarashi.Flow.PacketCodec
+  ( TaskPacket (..)
+  , decodePacketResilient
   )
 import Yamaarashi.Sandbox.Bwrap
   ( AdmissionDecision (..)
   , ResourceSnapshot (..)
   , decideAdmission
-  , defaultBwrapConfig
   , queryResourceGovernor
-  , runInBwrapCage
+  )
+import Yamaarashi.WorkDAG.Ingest
+  ( PacketNode (..)
+  , PacketStatus (..)
+  , WorkDagState (..)
+  , detectCycles
   )
 
 ---------------------------------------------------------------------------------
@@ -283,6 +312,7 @@ data DaemonConfig = DaemonConfig
   , dcMode       :: !Text
   , dcOnce       :: !Bool
   , dcNoSystemd  :: !Bool
+  , dcWorkerCmd  :: !(Maybe FilePath)
   } deriving stock (Eq, Show, Generic)
 
 -- | Sensible defaults for yamaarashi daemon.
@@ -294,6 +324,7 @@ defaultDaemonConfig = DaemonConfig
   , dcMode       = "throughput"
   , dcOnce       = False
   , dcNoSystemd  = False
+  , dcWorkerCmd  = Nothing
   }
 
 -- | Run the detached yamaarashi daemon server hosting AF_UNIX control socket and dispatch loop.
@@ -360,7 +391,13 @@ socketListenerLoop serverSock cfg mplVar _activeVar drainVar wakeSignal = go
     go = do
       connRes <- try (Socket.accept serverSock) :: IO (Either SomeException (Socket.Socket, Socket.SockAddr))
       case connRes of
-        Left (_err :: SomeException) -> threadDelay 50000
+        Left (_err :: SomeException) -> do
+          draining <- readTVarIO drainVar
+          if draining
+            then pure ()
+            else do
+              threadDelay 50000
+              go
         Right (clientSock, _) -> do
           void $ forkIO $ handleClient clientSock
           go
@@ -422,7 +459,17 @@ socketListenerLoop serverSock cfg mplVar _activeVar drainVar wakeSignal = go
                     pure (RespOk ("Edited pending packet " <> eid))
 
       ReqCancel pid -> do
-        void $ cancelOrSupersedePacket (dcDbPath cfg) pid Nothing
+        res <- cancelOrSupersedePacket (dcDbPath cfg) pid Nothing
+        case res of
+          Right (Just osPid) -> do
+            void $ forkIO $ do
+              void (try (signalProcessGroup sigTERM (fromIntegral osPid)) :: IO (Either SomeException ()))
+              threadDelay 3000000
+              void (try (signalProcessGroup sigKILL (fromIntegral osPid)) :: IO (Either SomeException ()))
+          Right Nothing ->
+            putStrLn $ "[Daemon] Packet " ++ T.unpack pid ++ " had no active OS worker PID"
+          Left err ->
+            putStrLn $ "[Daemon] ReqCancel error: " ++ T.unpack err
         pure (RespOk ("Canceled packet " <> pid))
 
       ReqSupersede oldId repPath -> do
@@ -453,7 +500,7 @@ socketListenerLoop serverSock cfg mplVar _activeVar drainVar wakeSignal = go
             pure (RespOk ("Superseded packet " <> oldId))
 
       ReqStatus wantJson wantTree -> do
-        pkts <- nextReadyPackets (dcDbPath cfg)
+        pkts <- listAllPackets (dcDbPath cfg)
         if wantJson
           then pure (RespStatus (TE.decodeUtf8 (BSL.toStrict (encode (map prPacketId pkts)))))
           else if wantTree
@@ -467,7 +514,7 @@ socketListenerLoop serverSock cfg mplVar _activeVar drainVar wakeSignal = go
           Just pkt -> pure (RespOk (prSpecJson pkt))
 
       ReqDag wantDot -> do
-        pkts <- nextReadyPackets (dcDbPath cfg)
+        pkts <- listAllPackets (dcDbPath cfg)
         if wantDot
           then pure (RespDag (renderDagDot pkts))
           else pure (RespDag (renderDagAscii pkts))
@@ -477,31 +524,109 @@ socketListenerLoop serverSock cfg mplVar _activeVar drainVar wakeSignal = go
         if not exists
           then pure (RespError ("File not found: " <> T.pack path))
           else do
-            specContent <- T.pack <$> readFile path
-            let pId = T.pack (takeBaseName path)
-                pkt = PacketRecord
-                  { prPacketId       = pId
-                  , prArcId          = "ARC-DEFAULT"
-                  , prCampaignId     = "CAMPAIGN-DEFAULT"
-                  , prRepoDir        = "."
-                  , prPacketPath     = path
-                  , prSpecJson       = specContent
-                  , prPriority       = 5
-                  , prPertMostLikely = 4
-                  , prState          = StatePending
-                  , prGateRole       = "ImplUnderFrozenGate"
-                  , prWorkerPid      = Nothing
-                  , prAttempt        = 0
-                  , prVersion        = 1
-                  , prSupersededBy   = Nothing
-                  , prDeps           = []
-                  }
-            void $ submitPacket (dcDbPath cfg) pkt
-            void (tryPutMVar wakeSignal ())
-            pure (RespOk ("Submitted: " <> T.pack path))
+            eMatrix <- try (loadCampaignMatrix path) :: IO (Either SomeException (Either Text CampaignMatrix))
+            case eMatrix of
+              Right (Right matrix) | not (null (matrixArcs matrix)) -> do
+                let camp = CampaignRecord
+                      { crCampaignId = matrixId matrix
+                      , crTitle      = matrixDescription matrix
+                      , crPriority   = 0
+                      , crState      = StatePending
+                      , crVersion    = 1
+                      , crCreatedAt  = ""
+                      , crUpdatedAt  = ""
+                      }
+                    arcRecs = map (\arc -> ArcRecord
+                      { arArcId      = arcId arc
+                      , arCampaignId = matrixId matrix
+                      , arTitle      = arcTitle arc
+                      , arPriority   = 0
+                      , arState      = StatePending
+                      , arDependsOn  = arcDependsOnArcs arc
+                      , arVersion    = 1
+                      }) (matrixArcs matrix)
+                _ <- submitCampaignMatrix (dcDbPath cfg) camp arcRecs
+                eUnfolded <- unfoldCampaignMatrix matrix
+                case eUnfolded of
+                  Left err -> pure (RespError ("Failed to unfold campaign matrix: " <> err))
+                  Right arcMap -> do
+                    allExisting <- listAllPackets (dcDbPath cfg)
+                    let leafPkts = [ (aId, p) | (aId, pkts) <- Map.toList arcMap, p <- pkts ]
+                        newNodes = [ (ulpId p, PacketNode (ulpId p) "." path (ulpDependsOn p) StatusPending "") | (_, p) <- leafPkts ]
+                        nodeMap0 = Map.fromList [ (prPacketId p, PacketNode (prPacketId p) (prRepoDir p) (prPacketPath p) (prDeps p) StatusPending "") | p <- allExisting ]
+                        fullNodeMap = Map.union (Map.fromList newNodes) nodeMap0
+                        cycles = detectCycles (WorkDagState fullNodeMap)
+                    if not (null cycles)
+                      then pure (RespError ("ERR_CYCLE: campaign matrix contains cycle: " <> T.pack (show cycles)))
+                      else do
+                        forM_ leafPkts $ \(aId, p) -> do
+                          let pktRec = PacketRecord
+                                { prPacketId       = ulpId p
+                                , prArcId          = aId
+                                , prCampaignId     = matrixId matrix
+                                , prRepoDir        = "."
+                                , prPacketPath     = path
+                                , prSpecJson       = ulpRawPacketYaml p
+                                , prPriority       = 5
+                                , prPertMostLikely = ulpRunBudgetSeconds p `div` 60
+                                , prState          = StatePending
+                                , prGateRole       = "ImplUnderFrozenGate"
+                                , prWorkerPid      = Nothing
+                                , prAttempt        = 0
+                                , prVersion        = 1
+                                , prSupersededBy   = Nothing
+                                , prDeps           = ulpDependsOn p
+                                }
+                          void $ submitPacket (dcDbPath cfg) pktRec
+                        void (tryPutMVar wakeSignal ())
+                        pure (RespOk ("Submitted campaign matrix: " <> T.pack path))
+              _ -> do
+                ePkt <- try (decodePacketResilient path) :: IO (Either SomeException (TaskPacket, Maybe FilePath))
+                case ePkt of
+                  Left ex -> pure (RespError ("Failed to decode task packet: " <> T.pack (show ex)))
+                  Right (pkt, _) -> do
+                    allPackets <- listAllPackets (dcDbPath cfg)
+                    let pId = packetId pkt
+                        aid = maybe "ARC-DEFAULT" id (packetArcId pkt)
+                        cid = "CAMPAIGN-DEFAULT"
+                        rdir = maybe "." T.pack (packetRepo pkt)
+                        prio = packetPriority pkt
+                        pert = packetPertMostLikely pkt
+                        deps = packetDependsOn pkt
+                        nodeMap0 = Map.fromList
+                          [ (prPacketId p, PacketNode (prPacketId p) (prRepoDir p) (prPacketPath p) (prDeps p) StatusPending "")
+                          | p <- allPackets
+                          ]
+                        newNode = PacketNode pId rdir path deps StatusPending ""
+                        fullNodeMap = Map.insert pId newNode nodeMap0
+                        cycles = detectCycles (WorkDagState fullNodeMap)
+                    if not (null cycles)
+                      then pure (RespError ("ERR_CYCLE: introduced cycle: " <> T.pack (show cycles)))
+                      else do
+                        let pktRec = PacketRecord
+                              { prPacketId       = pId
+                              , prArcId          = aid
+                              , prCampaignId     = cid
+                              , prRepoDir        = rdir
+                              , prPacketPath     = path
+                              , prSpecJson       = packetRawYaml pkt
+                              , prPriority       = prio
+                              , prPertMostLikely = pert
+                              , prState          = StatePending
+                              , prGateRole       = "ImplUnderFrozenGate"
+                              , prWorkerPid      = Nothing
+                              , prAttempt        = 0
+                              , prVersion        = 1
+                              , prSupersededBy   = Nothing
+                              , prDeps           = deps
+                              }
+                        void $ submitPacket (dcDbPath cfg) pktRec
+                        void (tryPutMVar wakeSignal ())
+                        pure (RespOk ("Submitted: " <> T.pack path))
 
       ReqTriageNext -> do
-        let inboxDir = ".yamaarashi" </> "triage-inbox"
+        let repoRoot = takeDirectory (takeDirectory (dcDbPath cfg))
+            inboxDir = repoRoot </> ".yamaarashi" </> "triage-inbox"
         ex <- doesDirectoryExist inboxDir
         if not ex
           then pure (RespTriage Nothing)
@@ -538,11 +663,23 @@ schedulerDispatchLoop cfg mplVar activeVar drainVar wakeSignal shutdownSignal = 
           if draining && Map.null active
             then pure ()
             else do
-              stepDispatch
-              -- Wait on wakeSignal with 2s passive timeout
-              _ <- tryTakeMVar wakeSignal
-              threadDelay 2000000
-              loop
+              nowUtc <- getCurrentTime
+              leases <- listLeases (dcDbPath cfg)
+              readyPackets <- nextReadyPackets (dcDbPath cfg)
+              let parkPlan = planGracefulPark readyPackets leases nowUtc
+              case parkPlan of
+                ParkUntil wakeUtc | Map.null active -> do
+                  when (not (dcNoSystemd cfg)) $ do
+                    void $ armOneShotWakeup "yamaarashi" wakeUtc
+                  pure ()
+                IdleShutdown | dcOnce cfg && Map.null active ->
+                  pure ()
+                _ -> do
+                  stepDispatch
+                  -- Wait on wakeSignal with 2s passive timeout
+                  _ <- tryTakeMVar wakeSignal
+                  threadDelay 2000000
+                  loop
 
     isJust (Just _) = True
     isJust Nothing  = False
@@ -584,18 +721,51 @@ schedulerDispatchLoop cfg mplVar activeVar drainVar wakeSignal shutdownSignal = 
 
       void $ forkFinally
         (do
-          -- Run worker inside cage or script
-          let cfgCage = defaultBwrapConfig "."
-          runInBwrapCage cfgCage "." ["sh", "-c", "echo 'worker running " ++ T.unpack pid ++ "'"]
+          (workerExe, workerArgs) <- case dcWorkerCmd cfg of
+            Just cmd -> pure (cmd, [prPacketPath pkt])
+            Nothing  -> do
+              selfPath <- getExecutablePath
+              let sibling = takeDirectory selfPath </> "yamaarashi-exec"
+              siblingExists <- doesFileExist sibling
+              exePath <- if siblingExists
+                then pure sibling
+                else do
+                  mPath <- findExecutable "yamaarashi-exec"
+                  case mPath of
+                    Just p  -> pure p
+                    Nothing -> pure "yamaarashi-exec"
+              pure (exePath, ["run", prPacketPath pkt])
+
+          let procConf = P.setCreateGroup True
+                       $ P.setStderr P.byteStringOutput
+                       $ P.proc workerExe workerArgs
+
+          p <- P.startProcess procConf
+          mPid <- P.getPid p
+          case mPid of
+            Just (CPid cpid) -> setPacketPid (dcDbPath cfg) pid (Just (fromIntegral cpid))
+            Nothing          -> pure ()
+          code <- P.waitExitCode p
+          errBs <- atomically (P.getStderr p)
+          setPacketPid (dcDbPath cfg) pid Nothing
+          pure (code, errBs)
         )
         (\case
-          Right (ExitSuccess, _, _) -> do
+          Right (ExitSuccess, _) -> do
             setPacketState (dcDbPath cfg) pid StateCompleted
             atomically $ modifyTVar' activeVar (Map.delete pid)
             void (tryPutMVar wakeSignal ())
-          _ -> do
+          Right (ExitFailure _c, errBs) -> do
+            let errTxt = TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict errBs)
+                errLines = reverse (take 30 (reverse (T.lines errTxt)))
             setPacketState (dcDbPath cfg) pid StateBlockedTriage
-            void $ recordTriageDigest (dcDbPath cfg) pid "Execution failed" ["Worker execution exited with failure"] [] ""
+            void $ recordTriageDigest (dcDbPath cfg) pid "WorkerExecutionFailed" errLines [] ""
+            atomically $ modifyTVar' activeVar (Map.delete pid)
+            void (tryPutMVar wakeSignal ())
+          Left (ex :: SomeException) -> do
+            let errLines = [T.pack (show ex)]
+            setPacketState (dcDbPath cfg) pid StateBlockedTriage
+            void $ recordTriageDigest (dcDbPath cfg) pid "WorkerException" errLines [] ""
             atomically $ modifyTVar' activeVar (Map.delete pid)
             void (tryPutMVar wakeSignal ())
         )
@@ -706,6 +876,7 @@ parseDaemonArgs ("--mpl" : nStr : rest) cfg =
 parseDaemonArgs ("--mode" : m : rest) cfg = parseDaemonArgs rest (cfg { dcMode = T.pack m })
 parseDaemonArgs ("--once" : rest) cfg = parseDaemonArgs rest (cfg { dcOnce = True })
 parseDaemonArgs ("--no-systemd" : rest) cfg = parseDaemonArgs rest (cfg { dcNoSystemd = True })
+parseDaemonArgs ("--worker-cmd" : cmd : rest) cfg = parseDaemonArgs rest (cfg { dcWorkerCmd = Just cmd })
 parseDaemonArgs (_ : rest) cfg = parseDaemonArgs rest cfg
 
 delegateToTool :: String -> [String] -> IO ()

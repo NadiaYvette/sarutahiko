@@ -21,6 +21,8 @@ module Yamaarashi.Daemon.Store
   , reprioritizeNode
   , pauseNode
   , nextReadyPackets
+  , listAllPackets
+  , setPacketPid
   , getPacket
   , setPacketState
   , listAuditLog
@@ -34,7 +36,6 @@ import Data.Int (Int64)
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Ord (Down (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -124,20 +125,20 @@ data PacketRecord = PacketRecord
   , prDeps           :: ![Text]
   } deriving stock (Eq, Show)
 
--- | Open a SQLite connection configured with WAL, full synchrony, busy timeout, and foreign keys.
+-- | Open a SQLite connection configured with busy timeout and foreign keys.
 withStoreDb :: FilePath -> (SQLite.Database -> IO a) -> IO a
 withStoreDb dbPath action = do
   createDirectoryIfMissing True (takeDirectory dbPath)
   bracket (SQLite.open (T.pack dbPath)) SQLite.close $ \db -> do
-    SQLite.exec db "PRAGMA journal_mode=WAL;"
-    SQLite.exec db "PRAGMA synchronous=FULL;"
-    SQLite.exec db "PRAGMA busy_timeout=5000;"
+    SQLite.exec db "PRAGMA busy_timeout=10000;"
     SQLite.exec db "PRAGMA foreign_keys=ON;"
     action db
 
 -- | Initialize the 3-tier blackboard schema.
 initDaemonStore :: FilePath -> IO ()
 initDaemonStore dbPath = withStoreDb dbPath $ \db -> do
+  SQLite.exec db "PRAGMA journal_mode=WAL;"
+  SQLite.exec db "PRAGMA synchronous=NORMAL;"
   SQLite.exec db
     "CREATE TABLE IF NOT EXISTS campaigns (\
     \  campaign_id TEXT PRIMARY KEY,\
@@ -208,7 +209,7 @@ initDaemonStore dbPath = withStoreDb dbPath $ \db -> do
 -- | Submit a campaign and its constituent arcs transactionally.
 submitCampaignMatrix :: FilePath -> CampaignRecord -> [ArcRecord] -> IO (Either Text ())
 submitCampaignMatrix dbPath camp arcs = withStoreDb dbPath $ \db -> do
-  SQLite.exec db "BEGIN TRANSACTION;"
+  SQLite.exec db "BEGIN IMMEDIATE TRANSACTION;"
   stmtC <- SQLite.prepare db
     "INSERT OR REPLACE INTO campaigns (campaign_id, title, priority, state, version) VALUES (?, ?, ?, ?, ?);"
   SQLite.bind stmtC
@@ -245,7 +246,7 @@ submitCampaignMatrix dbPath camp arcs = withStoreDb dbPath $ \db -> do
 -- | Register a task packet and its dependency edges.
 submitPacket :: FilePath -> PacketRecord -> IO (Either Text ())
 submitPacket dbPath pkt = withStoreDb dbPath $ \db -> do
-  SQLite.exec db "BEGIN TRANSACTION;"
+  SQLite.exec db "BEGIN IMMEDIATE TRANSACTION;"
   stmtP <- SQLite.prepare db
     "INSERT OR REPLACE INTO packets (packet_id, arc_id, campaign_id, repo_dir, packet_path, spec_json, priority, pert_most_likely, state, gate_role, worker_pid, attempt, version, superseded_by) \
     \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
@@ -289,7 +290,7 @@ submitPacket dbPath pkt = withStoreDb dbPath $ \db -> do
 -- Fails closed with Left "ERR_VERSION_MISMATCH" if expected version does not match.
 editPendingPacket :: FilePath -> Text -> Int -> (PacketRecord -> PacketRecord) -> IO (Either Text PacketRecord)
 editPendingPacket dbPath pId expectedVersion modifyFn = withStoreDb dbPath $ \db -> do
-  SQLite.exec db "BEGIN TRANSACTION;"
+  SQLite.exec db "BEGIN IMMEDIATE TRANSACTION;"
   mCurrent <- fetchPacketRaw db pId
   case mCurrent of
     Nothing -> do
@@ -361,7 +362,7 @@ editPendingPacket dbPath pId expectedVersion modifyFn = withStoreDb dbPath $ \db
 -- Returns Just workerPid if the packet was running so the caller can send PGID signals.
 cancelOrSupersedePacket :: FilePath -> Text -> Maybe PacketRecord -> IO (Either Text (Maybe Int))
 cancelOrSupersedePacket dbPath pId mReplacement = withStoreDb dbPath $ \db -> do
-  SQLite.exec db "BEGIN TRANSACTION;"
+  SQLite.exec db "BEGIN IMMEDIATE TRANSACTION;"
   mCurrent <- fetchPacketRaw db pId
   case mCurrent of
     Nothing -> do
@@ -455,9 +456,10 @@ pauseNode dbPath entityKind entityId shouldPause = withStoreDb dbPath $ \db -> d
   logAudit db entityKind entityId "pauseNode" ("Set state to " <> targetState)
   pure (Right ())
 
--- | Returns pending packets whose campaign and arc are active (not paused/draining/canceled/superseded)
--- and whose dependency packets are all completed, ordered lexicographically by:
--- (campaignPriority, arcPriority, packetPriority, pertMostLikely, packetId).
+-- | Returns pending packets whose campaign and arc are active (not paused/draining/canceled/superseded),
+-- whose arc-level dependencies have no incomplete packets,
+-- and whose dependency packets are all completed, ordered ascending by:
+-- (campaignPriority, arcPriority, packetPriority, pertMostLikely, packetId) matching Schema V3 (P0 highest).
 nextReadyPackets :: FilePath -> IO [PacketRecord]
 nextReadyPackets dbPath = withStoreDb dbPath $ \db -> do
   allPackets <- fetchAllPacketsRaw db
@@ -465,6 +467,7 @@ nextReadyPackets dbPath = withStoreDb dbPath $ \db -> do
   arcMap  <- fetchAllArcsRaw db
 
   let packetStateMap = Map.fromList [(prPacketId p, prState p) | p <- allPackets]
+      arcPacketsMap = Map.fromListWith (++) [(prArcId p, [p]) | p <- allPackets]
 
       isCampaignActive cId = case Map.lookup cId campMap of
         Just c  -> crState c `notElem` [StatePaused, StateDraining, StateCanceled, StateSuperseded]
@@ -474,12 +477,21 @@ nextReadyPackets dbPath = withStoreDb dbPath $ \db -> do
         Just a  -> arState a `notElem` [StatePaused, StateDraining, StateCanceled, StateSuperseded]
         Nothing -> True
 
+      isArcDepSatisfied depArcId =
+        let pktsInDepArc = Map.findWithDefault [] depArcId arcPacketsMap
+        in all (\p -> prState p == StateCompleted) pktsInDepArc
+
+      areArcDepsSatisfied aId = case Map.lookup aId arcMap of
+        Just a  -> all isArcDepSatisfied (arDependsOn a)
+        Nothing -> True
+
       areDepsCompleted deps = all (\d -> Map.lookup d packetStateMap == Just StateCompleted) deps
 
       isReady p =
         prState p == StatePending
           && isCampaignActive (prCampaignId p)
           && isArcActive (prArcId p)
+          && areArcDepsSatisfied (prArcId p)
           && areDepsCompleted (prDeps p)
 
       readyCandidates = filter isReady allPackets
@@ -487,9 +499,24 @@ nextReadyPackets dbPath = withStoreDb dbPath $ \db -> do
       keyFor p =
         let cPrio = maybe 0 crPriority (Map.lookup (prCampaignId p) campMap)
             aPrio = maybe 0 arPriority (Map.lookup (prArcId p) arcMap)
-        in (Down cPrio, Down aPrio, Down (prPriority p), prPertMostLikely p, prPacketId p)
+        in (cPrio, aPrio, prPriority p, prPertMostLikely p, prPacketId p)
 
   pure (sortOn keyFor readyCandidates)
+
+-- | Fetch all task packet records from the store.
+listAllPackets :: FilePath -> IO [PacketRecord]
+listAllPackets dbPath = withStoreDb dbPath fetchAllPacketsRaw
+
+-- | Set or clear the worker OS PID for a packet.
+setPacketPid :: FilePath -> Text -> Maybe Int -> IO ()
+setPacketPid dbPath pId mPid = withStoreDb dbPath $ \db -> do
+  stmt <- SQLite.prepare db "UPDATE packets SET worker_pid = ? WHERE packet_id = ?;"
+  case mPid of
+    Just pid -> SQLite.bind stmt [SQLite.SQLInteger (fromIntegral pid), SQLite.SQLText pId]
+    Nothing  -> SQLite.bind stmt [SQLite.SQLNull, SQLite.SQLText pId]
+  _ <- SQLite.step stmt
+  SQLite.finalize stmt
+  logAudit db "packet" pId "setPacketPid" ("PID: " <> T.pack (show mPid))
 
 -- | Fetch single packet by ID.
 getPacket :: FilePath -> Text -> IO (Maybe PacketRecord)

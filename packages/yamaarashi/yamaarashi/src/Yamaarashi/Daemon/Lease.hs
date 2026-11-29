@@ -85,7 +85,7 @@ recordRateLimitMeta dbPath provider mRetryAfter mRemaining = withStoreDb dbPath 
           let ep = nowEpoch + fromIntegral s
           in (ep, ep)
         _ ->
-          if (provider == "ai_studio" || provider == "gemini") && mRemaining == Just 0
+          if (provider == "ai_studio" || provider == "ai-studio" || provider == "gemini") && mRemaining == Just 0
             then
               let nextPT = computeNextMidnightPT nowUtc
                   ep = floor (utcTimeToPOSIXSeconds nextPT)

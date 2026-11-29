@@ -19,6 +19,7 @@ module Utai.Client
   , callOpenAIWithMeta
   , callOpenAIWithTimeout
   , callOpenAIWithFallback
+  , callOpenAIWithFallbackMeta
 
     -- * Effectful Carrier
   , runModelAPIOpenAI
@@ -124,14 +125,21 @@ parseRateLimitHeaders ls = foldl' parseHeaderLine mempty ls
 callOpenAIWithTimeout :: Int -> Int -> ProviderProfile -> CompletionReq -> IO (Either Text CompletionResp)
 callOpenAIWithTimeout maxSec connectSec profile req = fst <$> callOpenAIWithMetaAndTimeout maxSec connectSec profile req
 
+-- | Call with deterministic fallback cascades across multiple provider profiles, capturing rate limit metadata.
+callOpenAIWithFallbackMeta :: [ProviderProfile] -> CompletionReq -> IO (Either Text CompletionResp, RateLimitMeta)
+callOpenAIWithFallbackMeta profiles req = go mempty profiles
+  where
+    go lastMeta [] = pure (Left "All provider profiles exhausted in fallback chain.", lastMeta)
+    go lastMeta (p:ps) = do
+      (res, meta) <- callOpenAIWithMeta p req
+      let currentMeta = if meta == mempty then lastMeta else meta
+      case res of
+        Right resp -> pure (Right resp, currentMeta)
+        Left _err  -> go currentMeta ps
+
 -- | Call with deterministic fallback cascades across multiple provider profiles.
 callOpenAIWithFallback :: [ProviderProfile] -> CompletionReq -> IO (Either Text CompletionResp)
-callOpenAIWithFallback [] _ = pure $ Left "All provider profiles exhausted in fallback chain."
-callOpenAIWithFallback (p:ps) req = do
-  res <- callOpenAI p req
-  case res of
-    Right resp -> pure (Right resp)
-    Left _err  -> callOpenAIWithFallback ps req
+callOpenAIWithFallback ps req = fst <$> callOpenAIWithFallbackMeta ps req
 
 -- | Production Effectful carrier interpreting 'ModelAPI' over OpenAI-compatible endpoints.
 runModelAPIOpenAI :: (IOE :> es) => ProviderProfile -> Eff (ModelAPI : es) a -> Eff es a

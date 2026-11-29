@@ -1,5 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# OPTIONS_GHC -Wno-partial-fields #-}
 
 -- | Module      : Yamaarashi.Flow.PacketCodec
 -- Description : Resilient Ingress Codec for Task Packets, Dhall Manifests, & Prepared .gpatch Sketches
@@ -66,6 +67,10 @@ data TaskPacket = TaskPacket
   , packetFilePath          :: !(Maybe FilePath)
   , packetAttachments       :: ![(FilePath, Text, Bool)]
   , packetVerificationCmds  :: ![Text]
+  , packetPriority          :: !Int
+  , packetPertMostLikely    :: !Int
+  , packetDependsOn         :: ![Text]
+  , packetArcId             :: !(Maybe Text)
   } deriving (Show, Eq)
 
 -- | Check whether a file is a .gpatch bundle.
@@ -122,6 +127,10 @@ decodePacketResilient path
                 , packetFilePath          = Just path
                 , packetAttachments       = []
                 , packetVerificationCmds  = []
+                , packetPriority          = 5
+                , packetPertMostLikely    = 4
+                , packetDependsOn         = []
+                , packetArcId             = Nothing
                 }
           pure (packet, Just path)
   | otherwise = do
@@ -206,6 +215,20 @@ decodePacketResilient path
                     Just (Aeson.String s) -> Just s
                     _                     -> Nothing
                   pVerifyCmds = extractListKey "verificationCmds"
+                  pDependsOn = extractListKey "dependsOn" ++ extractListKey "depends_on"
+                  pPriority = case extractInt "priority" of
+                    Just p -> p
+                    Nothing -> case KM.lookup "verification" obj of
+                      Just (Aeson.Object vo) -> case KM.lookup "priority" vo of
+                        Just (Aeson.Number n) -> round n
+                        _                     -> 5
+                      _ -> 5
+                  pPert = case KM.lookup "pert" obj of
+                    Just (Aeson.Object po) -> case KM.lookup "mostLikely" po of
+                      Just (Aeson.Number n) -> round n
+                      _                     -> 4
+                    _ -> 4
+                  pArcId = let a = extractTxt "arcId" in if T.null a then Nothing else Just a
                   pAttachments = case KM.lookup "attachments" obj of
                     Just (Aeson.Array arr) ->
                       [ (T.unpack relPath, payload, ow)
@@ -247,6 +270,10 @@ decodePacketResilient path
                     , packetFilePath          = Just path
                     , packetAttachments       = pAttachments
                     , packetVerificationCmds  = pVerifyCmds
+                    , packetPriority          = pPriority
+                    , packetPertMostLikely    = pPert
+                    , packetDependsOn         = pDependsOn
+                    , packetArcId             = pArcId
                     }
               pure (pkt, Nothing)
             _ -> fallbackYaml path content
@@ -290,6 +317,14 @@ parseBasicYaml fallbackId txt =
       rawExec = findVal "executor"
       pExec = if T.null rawExec then "auto" else normalizeExec rawExec
       pSeeds = map T.unpack (extractList "seeds" ++ extractList "seed_files")
+      pDependsOn = extractList "dependsOn" ++ extractList "depends_on"
+      pPriority = case reads (T.unpack (findVal "priority")) of
+        [(p, "")] -> p
+        _         -> 5
+      pPert = case reads (T.unpack (findVal "pertMostLikely")) of
+        [(p, "")] -> p
+        _         -> 4
+      pArcId = let a = findVal "arcId" in if T.null a then Nothing else Just a
       rawRepo = let r1 = findVal "repo"
                     r2 = findVal "repoDir"
                     r3 = findVal "repo_dir"
@@ -318,4 +353,8 @@ parseBasicYaml fallbackId txt =
     , packetFilePath          = Nothing
     , packetAttachments       = []
     , packetVerificationCmds  = []
+    , packetPriority          = pPriority
+    , packetPertMostLikely    = pPert
+    , packetDependsOn         = pDependsOn
+    , packetArcId             = pArcId
     }

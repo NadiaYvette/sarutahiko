@@ -1323,20 +1323,29 @@ prop_store_priority_cascade_ordering = property $ do
   let testDir = tmpRoot </> ("store-prio-test-" ++ show t)
       dbPath = testDir </> "daemon.sqlite3"
   evalIO $ Store.initDaemonStore dbPath
-  let camp1 = Store.CampaignRecord "CAMP-1" "Low Prio Camp" 10 Store.StatePending 1 "2026-01-01" "2026-01-01"
-      camp2 = Store.CampaignRecord "CAMP-2" "High Prio Camp" 100 Store.StatePending 1 "2026-01-01" "2026-01-01"
+  let camp1 = Store.CampaignRecord "CAMP-1" "P0 Camp" 0 Store.StatePending 1 "2026-01-01" "2026-01-01"
+      camp2 = Store.CampaignRecord "CAMP-2" "P40 Camp" 40 Store.StatePending 1 "2026-01-01" "2026-01-01"
       arc1  = Store.ArcRecord "ARC-1" "CAMP-1" "Arc 1" 5 Store.StatePending [] 1
       arc2  = Store.ArcRecord "ARC-2" "CAMP-2" "Arc 2" 5 Store.StatePending [] 1
-      pkt1  = Store.PacketRecord "PKT-1" "ARC-1" "CAMP-1" "/repo" "p1.dhall" "{}" 999 1 Store.StatePending "Role" Nothing 0 1 Nothing []
+      arc3  = Store.ArcRecord "ARC-3" "CAMP-1" "Arc 3" 1 Store.StatePending ["ARC-1"] 1
+      pkt1  = Store.PacketRecord "PKT-1" "ARC-1" "CAMP-1" "/repo" "p1.dhall" "{}" 1 1 Store.StatePending "Role" Nothing 0 1 Nothing []
       pkt2  = Store.PacketRecord "PKT-2" "ARC-2" "CAMP-2" "/repo" "p2.dhall" "{}" 1 1 Store.StatePending "Role" Nothing 0 1 Nothing []
-  _ <- evalIO $ Store.submitCampaignMatrix dbPath camp1 [arc1]
+      pkt3  = Store.PacketRecord "PKT-3" "ARC-3" "CAMP-1" "/repo" "p3.dhall" "{}" 1 1 Store.StatePending "Role" Nothing 0 1 Nothing []
+  _ <- evalIO $ Store.submitCampaignMatrix dbPath camp1 [arc1, arc3]
   _ <- evalIO $ Store.submitCampaignMatrix dbPath camp2 [arc2]
   _ <- evalIO $ Store.submitPacket dbPath pkt1
   _ <- evalIO $ Store.submitPacket dbPath pkt2
+  _ <- evalIO $ Store.submitPacket dbPath pkt3
 
   ready <- evalIO $ Store.nextReadyPackets dbPath
-  -- CAMP-2 has priority 100 > CAMP-1 priority 10, so PKT-2 must come before PKT-1
-  map Store.prPacketId ready === ["PKT-2", "PKT-1"]
+  -- CAMP-1 has priority 0 (P0) < CAMP-2 priority 40 (P40), so PKT-1 must come before PKT-2.
+  -- PKT-3 is in ARC-3 which depends on ARC-1; since PKT-1 is not yet completed, PKT-3 is not ready.
+  map Store.prPacketId ready === ["PKT-1", "PKT-2"]
+
+  -- Complete PKT-1: PKT-3 should now become ready and come first (CAMP-1 P0)
+  evalIO $ Store.setPacketState dbPath "PKT-1" Store.StateCompleted
+  readyAfter <- evalIO $ Store.nextReadyPackets dbPath
+  map Store.prPacketId readyAfter === ["PKT-3", "PKT-2"]
 
 prop_store_supersede_and_cancel :: Property
 prop_store_supersede_and_cancel = property $ do

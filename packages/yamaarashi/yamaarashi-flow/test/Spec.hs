@@ -4,9 +4,10 @@ module Main (main) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (SomeException, finally, try)
-import Control.Monad (forM_)
+import Control.Monad (forM_, unless)
 import qualified Data.ByteString.Char8 as BSC
 import Data.IORef
+import Data.List (isInfixOf)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as T
@@ -22,6 +23,7 @@ import System.Directory
   )
 import System.FilePath ((</>))
 import System.IO (hClose, openTempFile)
+import System.Posix.Files (setFileMode)
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import Test.Tasty
 import Test.Tasty.Hedgehog
@@ -44,6 +46,7 @@ tests = testGroup "Yamaarashi Flow Scheduler"
   , testProperty "Task ledger: database vacuum cleans up storage" prop_task_ledger_vacuum
   , testProperty "AF_UNIX daemon RPC roundtrip, live mutation, and immutable running rejection" prop_control_af_unix_roundtrip_and_lifecycle
   , testProperty "Pure DAG renderers produce ASCII tree and Graphviz DOT with semantic colors" prop_pure_dag_renderers
+  , testProperty "Daemon end-to-end worker execution, triage inbox digest, and status rendering" prop_control_daemon_worker_execution
   , testProperty "CLI daemon args parsing obeys options" prop_cli_parse_daemon_args
   ]
 
@@ -317,6 +320,7 @@ prop_control_af_unix_roundtrip_and_lifecycle = property $ do
         , Ctl.dcMode       = "interactive"
         , Ctl.dcOnce       = False
         , Ctl.dcNoSystemd  = True
+        , Ctl.dcWorkerCmd  = Just "true"
         }
 
   daemonTidRef <- evalIO $ newIORef Nothing
@@ -409,5 +413,117 @@ prop_cli_parse_daemon_args = property $ do
   Ctl.dcMplCap cfg === mpl
   Ctl.dcOnce cfg === True
   Ctl.dcNoSystemd cfg === True
+
+prop_control_daemon_worker_execution :: Property
+prop_control_daemon_worker_execution = withTests 5 $ property $ do
+  tmpRoot <- evalIO getTemporaryDirectory
+  t <- forAll $ Gen.int (Range.linear 1000 999999)
+  let testDir = tmpRoot </> ("yama-daemon-e2e-" ++ show t)
+      sockPath = testDir </> "daemon.sock"
+      dbPath = testDir </> "repo" </> ".yamaarashi" </> "events.sqlite3"
+      workerScript = testDir </> "worker.sh"
+      passPktPath = testDir </> "PKT-PASS.json"
+      failPktPath = testDir </> "PKT-FAIL.json"
+
+  evalIO $ do
+    createDirectoryIfMissing True (testDir </> "repo" </> ".yamaarashi")
+    writeFile workerScript $ unlines
+      [ "#!/usr/bin/env bash"
+      , "target=\"${1:-}\""
+      , "case \"$target\" in"
+      , "  *FAIL*)"
+      , "    echo 'Simulated worker failure stderr' >&2"
+      , "    exit 1"
+      , "    ;;"
+      , "  *)"
+      , "    echo 'Simulated worker success stdout'"
+      , "    exit 0"
+      , "    ;;"
+      , "esac"
+      ]
+    setFileMode workerScript 0o755
+
+    writeFile passPktPath "{\"schemaVersion\":\"3.0.0\",\"id\":\"PKT-PASS\",\"title\":\"Passing Packet\",\"priority\":5,\"pert\":{\"mostLikely\":2}}"
+    writeFile failPktPath "{\"schemaVersion\":\"3.0.0\",\"id\":\"PKT-FAIL\",\"title\":\"Failing Packet\",\"priority\":10,\"pert\":{\"mostLikely\":3}}"
+
+  let cfg = Ctl.DaemonConfig
+        { Ctl.dcSocketPath = Just sockPath
+        , Ctl.dcDbPath     = dbPath
+        , Ctl.dcMplCap     = 2
+        , Ctl.dcMode       = "interactive"
+        , Ctl.dcOnce       = False
+        , Ctl.dcNoSystemd  = True
+        , Ctl.dcWorkerCmd  = Just workerScript
+        }
+
+  daemonTidRef <- evalIO $ newIORef Nothing
+  let cleanup = do
+        mTid <- readIORef daemonTidRef
+        forM_ mTid killThread
+        _ <- try @SomeException (removeDirectoryRecursive testDir)
+        pure ()
+
+  evalIO $ (`finally` cleanup) $ do
+    tid <- forkIO $ Ctl.runDaemonServer cfg
+    writeIORef daemonTidRef (Just tid)
+
+    -- Wait for socket
+    let waitSock (n :: Int) = do
+          ex <- doesFileExist sockPath
+          if ex || n <= 0
+            then pure ()
+            else threadDelay 50000 >> waitSock (n - 1)
+    waitSock 30
+
+    -- Submit both packets
+    rSub1 <- Ctl.sendControlReq sockPath (Ctl.ReqSubmit passPktPath)
+    case rSub1 of
+      Right (Ctl.RespOk _) -> pure ()
+      _                    -> error "Failed to submit PKT-PASS"
+
+    rSub2 <- Ctl.sendControlReq sockPath (Ctl.ReqSubmit failPktPath)
+    case rSub2 of
+      Right (Ctl.RespOk _) -> pure ()
+      _                    -> error "Failed to submit PKT-FAIL"
+
+    -- Wait for workers to execute
+    let waitFinished (n :: Int) = do
+          rStat <- Ctl.sendControlReq sockPath (Ctl.ReqStatus False True)
+          case rStat of
+            Right (Ctl.RespStatus st)
+              | "[COMPLETED]" `T.isInfixOf` st && "[BLOCKED_TRIAGE]" `T.isInfixOf` st -> pure ()
+              | n <= 0 -> error ("Timeout waiting for workers to complete. Last status: " ++ T.unpack st)
+              | otherwise -> threadDelay 200000 >> waitFinished (n - 1)
+            _ -> threadDelay 200000 >> waitFinished (n - 1)
+    waitFinished 50
+
+    -- Verify status shows both
+    rFinalStat <- Ctl.sendControlReq sockPath (Ctl.ReqStatus False True)
+    case rFinalStat of
+      Right (Ctl.RespStatus st) -> do
+        unless ("PKT-PASS" `T.isInfixOf` st && "[COMPLETED]" `T.isInfixOf` st) $
+          error "PKT-PASS not marked completed in status"
+        unless ("PKT-FAIL" `T.isInfixOf` st && "[BLOCKED_TRIAGE]" `T.isInfixOf` st) $
+          error "PKT-FAIL not marked blocked triage in status"
+      _ -> error "Expected RespStatus"
+
+    -- Verify triage inbox has PKT-FAIL.json
+    let triageFile = testDir </> "repo" </> ".yamaarashi" </> "triage-inbox" </> "PKT-FAIL.json"
+    triageEx <- doesFileExist triageFile
+    unless triageEx $
+      error ("Expected triage bundle missing: " ++ triageFile)
+
+    triageContent <- readFile triageFile
+    unless ("WorkerExecutionFailed" `isInfixOf` triageContent || "WorkerException" `isInfixOf` triageContent) $
+      error ("Triage bundle missing failing gate: " ++ triageContent)
+
+    -- Verify ReqTriageNext pops the failure digest
+    rTriage <- Ctl.sendControlReq sockPath Ctl.ReqTriageNext
+    case rTriage of
+      Right (Ctl.RespTriage (Just cnt)) ->
+        unless ("PKT-FAIL" `T.isInfixOf` cnt) $
+          error "ReqTriageNext did not return PKT-FAIL digest"
+      _ -> error "Expected RespTriage with Just"
+
 
 
