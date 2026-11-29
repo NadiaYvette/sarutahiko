@@ -8,15 +8,29 @@ Reset Rule: Fresh sessions read `PLAN.md` for roadmap invariants and this file f
 
 ## 1. Operational Metadata
 
-* **Timestamp:** 2026-11-07T21:24:00+01:00
+* **Timestamp:** 2026-11-29T01:34:00+01:00
 * **Git Branch:** `master`
-* **HEAD Commit:** `fb7ef87` (*Implement Yamaarashi.Scheduler.ConcurrentZ3Pool*)
+* **HEAD Commit:** `2414136` (*Q02 Wiring Finish: Real Worker Dispatch, P0 Priority Polarity, Full-DAG Status, and Passive Lease Parking*)
 * **Toolchain:** GHC 9.12.2 / Cabal 3.18.1.0, `GHC2024`, zero warnings (`-Wall -Werror`)
 * **Worktree Health:** Clean
 
 ---
 
 ## 2. Recent Completed Actions
+
+1. **Executed Task Packet `TP-YAMA-Q02-005` (`2414136`):**
+   - **Daemon Store & Priority Polarity (`Store.hs`):** Fixed priority polarity in `nextReadyPackets` to sort ascending `(cPrio, aPrio, prPriority, prPertMostLikely, prPacketId)` matching Schema V3 (P0 highest priority); enforced arc-level `arDependsOn` dependency gating; exported `listAllPackets` and `setPacketPid`; hardened SQLite concurrency by setting `PRAGMA busy_timeout=10000;` on connection open and `PRAGMA journal_mode=WAL;` / `PRAGMA synchronous=NORMAL;` in `initDaemonStore`.
+   - **Provider Leases & Fallback Metadata (`Lease.hs` & `Utai.Client`):** Matched `"ai-studio"` alongside `"ai_studio"` and `"gemini"` in `recordRateLimitMeta`; implemented and exported `callOpenAIWithFallbackMeta` in `Utai.Client` preserving the last non-empty `RateLimitMeta`.
+   - **Real Worker Dispatch & Control Plane (`Control.hs`):**
+     * Added `dcWorkerCmd :: !(Maybe FilePath)` to `DaemonConfig` and CLI flag `--worker-cmd`.
+     * Replaced placeholder stub in `spawnWorkerSlot` with real worker process group execution (`P.setCreateGroup True`, `P.setStderr P.byteStringOutput`), tracked OS PID via `setPacketPid`, and recorded failure triage digests into `.yamaarashi/triage-inbox/<id>.json`.
+     * Wired `ReqCancel` to signal PGID with `sigTERM` and escalated `sigKILL` after 3s.
+     * Wired `ReqSubmit` to decode real `.dhall`/`.yaml` packets via `PacketCodec.decodePacketResilient` and campaign matrices via `loadCampaignMatrix`, enforcing `detectCycles` before committing.
+     * Updated `ReqStatus` and `ReqDag` to query `Store.listAllPackets` so all node states render.
+     * Wired `schedulerDispatchLoop` to check provider leases and execute graceful parking or idle shutdown.
+   - **Redundant Patch Pruning:** Removed obsolete patch bundles `scripts/tasks/TP-YAMA-Q02-{002,003,004}.patch`.
+   - **End-to-End Test Suite:** Added `prop_control_daemon_worker_execution` to `packages/yamaarashi/yamaarashi-flow/test/Spec.hs` testing worker execution, failure quarantine, triage inbox digests, and status rendering.
+   - **Verification Gates:** Verified 100% pass across `cabal v2-build --ghc-options=-Werror`, `cabal v2-test utai yamaarashi yamaarashi-flow` (77/77 tests passing), and `yamaarashi-v3-gate` with 100% frozen gate, anti-stub, and Sosa mutation adroitness (4/5 kill ratio). Fast-forward merged to `master` and archived packet to `plans/tier2-yamaarashi/completed/TP-YAMA-Q02-005.dhall`.
 
 1. **Implemented Kagami-Ita (鏡板) Token Accounting Substrate & Parallelised Test Suites (`638f705`):**
    - Implemented `Sarutahiko.Observability.TokenLedger`: turn token breakdown, cumulative counters, cache hit ratio calculation, and budget alarms.
