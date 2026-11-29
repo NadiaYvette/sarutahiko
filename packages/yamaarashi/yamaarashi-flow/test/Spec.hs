@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (SomeException, finally, try)
-import Control.Monad (forM_, unless)
+import Control.Monad (forM_, unless, when)
 import qualified Data.ByteString.Char8 as BSC
 import Data.IORef
 import Data.List (isInfixOf)
@@ -47,6 +47,7 @@ tests = testGroup "Yamaarashi Flow Scheduler"
   , testProperty "AF_UNIX daemon RPC roundtrip, live mutation, and immutable running rejection" prop_control_af_unix_roundtrip_and_lifecycle
   , testProperty "Pure DAG renderers produce ASCII tree and Graphviz DOT with semantic colors" prop_pure_dag_renderers
   , testProperty "Daemon end-to-end worker execution, triage inbox digest, and status rendering" prop_control_daemon_worker_execution
+  , testProperty "Daemon worker cancellation preserves StateCanceled with zero triage digest" prop_control_cancel_preserves_canceled
   , testProperty "CLI daemon args parsing obeys options" prop_cli_parse_daemon_args
   ]
 
@@ -308,10 +309,12 @@ prop_control_af_unix_roundtrip_and_lifecycle = property $ do
       dbPath = testDir </> "events.sqlite3"
       pktPath1 = testDir </> "PKT-01.json"
       pktPath2 = testDir </> "PKT-01-v2.json"
+      pktPathArc = testDir </> "PKT-CUSTOM-ARC.json"
 
   evalIO $ createDirectoryIfMissing True testDir
   evalIO $ writeFile pktPath1 "{\"schemaVersion\":\"3.0.0\",\"id\":\"PKT-01\",\"title\":\"Test Packet\"}"
   evalIO $ writeFile pktPath2 "{\"schemaVersion\":\"3.0.0\",\"id\":\"PKT-01\",\"title\":\"Test Packet Updated\"}"
+  evalIO $ writeFile pktPathArc "{\"schemaVersion\":\"3.0.0\",\"id\":\"PKT-CUSTOM-ARC\",\"arcId\":\"ARC-CUSTOM-EXPLICIT\",\"title\":\"Custom Arc Packet\"}"
 
   let cfg = Ctl.DaemonConfig
         { Ctl.dcSocketPath = Just sockPath
@@ -354,6 +357,11 @@ prop_control_af_unix_roundtrip_and_lifecycle = property $ do
     case rSub of
       Right (Ctl.RespOk _) -> pure ()
       _                    -> error "Expected RespOk on submit"
+
+    rSubArc <- Ctl.sendControlReq sockPath (Ctl.ReqSubmit pktPathArc)
+    case rSubArc of
+      Right (Ctl.RespOk _) -> pure ()
+      _                    -> error "Expected RespOk on submit with explicit arcId"
 
     -- 5. Status
     rStat <- Ctl.sendControlReq sockPath (Ctl.ReqStatus False True)
@@ -524,6 +532,96 @@ prop_control_daemon_worker_execution = withTests 5 $ property $ do
         unless ("PKT-FAIL" `T.isInfixOf` cnt) $
           error "ReqTriageNext did not return PKT-FAIL digest"
       _ -> error "Expected RespTriage with Just"
+
+prop_control_cancel_preserves_canceled :: Property
+prop_control_cancel_preserves_canceled = withTests 5 $ property $ do
+  tmpRoot <- evalIO getTemporaryDirectory
+  t <- forAll $ Gen.int (Range.linear 1000 999999)
+  let testDir = tmpRoot </> ("yama-cancel-test-" ++ show t)
+      sockPath = testDir </> "daemon.sock"
+      dbPath = testDir </> "repo" </> ".yamaarashi" </> "events.sqlite3"
+      workerScript = testDir </> "sleep-worker.sh"
+      sleepPktPath = testDir </> "PKT-SLEEP.json"
+
+  evalIO $ do
+    createDirectoryIfMissing True (testDir </> "repo" </> ".yamaarashi")
+    writeFile workerScript $ unlines
+      [ "#!/usr/bin/env bash"
+      , "sleep 30"
+      ]
+    setFileMode workerScript 0o755
+    writeFile sleepPktPath "{\"schemaVersion\":\"3.0.0\",\"id\":\"PKT-SLEEP\",\"arcId\":\"ARC-SLEEP\",\"title\":\"Sleep Packet\",\"priority\":1,\"pert\":{\"mostLikely\":1}}"
+
+  let cfg = Ctl.DaemonConfig
+        { Ctl.dcSocketPath = Just sockPath
+        , Ctl.dcDbPath     = dbPath
+        , Ctl.dcMplCap     = 2
+        , Ctl.dcMode       = "interactive"
+        , Ctl.dcOnce       = False
+        , Ctl.dcNoSystemd  = True
+        , Ctl.dcWorkerCmd  = Just workerScript
+        }
+
+  daemonTidRef <- evalIO $ newIORef Nothing
+  let cleanup = do
+        mTid <- readIORef daemonTidRef
+        forM_ mTid killThread
+        _ <- try @SomeException (removeDirectoryRecursive testDir)
+        pure ()
+
+  evalIO $ (`finally` cleanup) $ do
+    tid <- forkIO $ Ctl.runDaemonServer cfg
+    writeIORef daemonTidRef (Just tid)
+
+    let waitSock (n :: Int) = do
+          ex <- doesFileExist sockPath
+          if ex || n <= 0
+            then pure ()
+            else threadDelay 50000 >> waitSock (n - 1)
+    waitSock 30
+
+    rSub <- Ctl.sendControlReq sockPath (Ctl.ReqSubmit sleepPktPath)
+    case rSub of
+      Right (Ctl.RespOk _) -> pure ()
+      _                    -> error "Failed to submit PKT-SLEEP"
+
+    -- Wait until PKT-SLEEP is running
+    let waitRunning (n :: Int) = do
+          mPkt <- Store.getPacket dbPath "PKT-SLEEP"
+          case mPkt of
+            Just p | Store.prState p == Store.StateRunning -> pure ()
+            _ | n <= 0 -> error "Timeout waiting for PKT-SLEEP to enter StateRunning"
+              | otherwise -> threadDelay 50000 >> waitRunning (n - 1)
+    waitRunning 60
+
+    -- Cancel the running packet
+    rCancel <- Ctl.sendControlReq sockPath (Ctl.ReqCancel "PKT-SLEEP")
+    case rCancel of
+      Right (Ctl.RespOk _) -> pure ()
+      _                    -> error "Failed to cancel PKT-SLEEP"
+
+    -- Wait for worker process to terminate and verify StateCanceled is preserved
+    let waitCanceled (n :: Int) = do
+          mPkt <- Store.getPacket dbPath "PKT-SLEEP"
+          case mPkt of
+            Just p | Store.prState p == Store.StateCanceled -> pure ()
+            _ | n <= 0 -> error "Timeout waiting for StateCanceled"
+              | otherwise -> threadDelay 100000 >> waitCanceled (n - 1)
+    waitCanceled 50
+
+    threadDelay 200000
+    mFinalPkt <- Store.getPacket dbPath "PKT-SLEEP"
+    case mFinalPkt of
+      Just p -> do
+        unless (Store.prState p == Store.StateCanceled) $
+          error ("Expected StateCanceled to be preserved, got: " ++ show (Store.prState p))
+      Nothing -> error "PKT-SLEEP missing from store"
+
+    -- Verify NO triage inbox file created for PKT-SLEEP
+    let triageFile = testDir </> "repo" </> ".yamaarashi" </> "triage-inbox" </> "PKT-SLEEP.json"
+    triageEx <- doesFileExist triageFile
+    when triageEx $
+      error "Spurious triage bundle created for canceled packet!"
 
 
 

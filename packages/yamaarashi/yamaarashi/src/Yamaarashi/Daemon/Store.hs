@@ -247,6 +247,25 @@ submitCampaignMatrix dbPath camp arcs = withStoreDb dbPath $ \db -> do
 submitPacket :: FilePath -> PacketRecord -> IO (Either Text ())
 submitPacket dbPath pkt = withStoreDb dbPath $ \db -> do
   SQLite.exec db "BEGIN IMMEDIATE TRANSACTION;"
+  stmtC <- SQLite.prepare db
+    "INSERT OR IGNORE INTO campaigns (campaign_id, title, priority, state, version) VALUES (?, ?, 0, 'pending', 1);"
+  SQLite.bind stmtC
+    [ SQLite.SQLText (prCampaignId pkt)
+    , SQLite.SQLText ("Auto Campaign " <> prCampaignId pkt)
+    ]
+  _ <- SQLite.step stmtC
+  SQLite.finalize stmtC
+
+  stmtA <- SQLite.prepare db
+    "INSERT OR IGNORE INTO arcs (arc_id, campaign_id, title, priority, state, depends_on_json, version) VALUES (?, ?, ?, 0, 'pending', '[]', 1);"
+  SQLite.bind stmtA
+    [ SQLite.SQLText (prArcId pkt)
+    , SQLite.SQLText (prCampaignId pkt)
+    , SQLite.SQLText ("Auto Arc " <> prArcId pkt)
+    ]
+  _ <- SQLite.step stmtA
+  SQLite.finalize stmtA
+
   stmtP <- SQLite.prepare db
     "INSERT OR REPLACE INTO packets (packet_id, arc_id, campaign_id, repo_dir, packet_path, spec_json, priority, pert_most_likely, state, gate_role, worker_pid, attempt, version, superseded_by) \
     \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"

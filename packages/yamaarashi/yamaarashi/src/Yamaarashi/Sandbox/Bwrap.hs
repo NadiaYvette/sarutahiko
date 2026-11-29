@@ -14,6 +14,7 @@ module Yamaarashi.Sandbox.Bwrap
   , AdmissionDecision (..)
   , buildBwrapArgs
   , buildSystemdScopeArgs
+  , buildSystemdScopeWrapper
   , queryResourceGovernor
   , decideAdmission
   , resolveBwrapConfig
@@ -184,6 +185,24 @@ buildSystemdScopeArgs cfg workDir cmd =
         Just cpus | not (T.null cpus) -> ["-p", "AllowedCPUs=" ++ T.unpack cpus]
         _                             -> []
   in baseScope ++ cpuArgs ++ ["--", "bwrap"] ++ bwrapArgs
+
+-- | Pure argument builder wrapping any command invocation in systemd-run --scope.
+buildSystemdScopeWrapper :: BwrapConfig -> [String] -> [String]
+buildSystemdScopeWrapper cfg cmd =
+  let baseScope =
+        [ "--user"
+        , "--scope"
+        , "--quiet"
+        , "--slice=builds.slice"
+        , "-p"
+        , "MemoryHigh=" ++ T.unpack (bwMemoryHigh cfg)
+        , "-p"
+        , "MemorySwapMax=" ++ T.unpack (bwMemorySwapMax cfg)
+        ]
+      cpuArgs = case bwAllowedCpus cfg of
+        Just cpus | not (T.null cpus) -> ["-p", "AllowedCPUs=" ++ T.unpack cpus]
+        _                             -> []
+  in baseScope ++ cpuArgs ++ ["--"] ++ cmd
 
 -- | Query nadiverse-resource-gov for host resource snapshot.
 queryResourceGovernor :: Maybe Text -> IO (Either Text ResourceSnapshot)

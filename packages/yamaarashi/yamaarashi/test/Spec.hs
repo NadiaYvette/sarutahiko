@@ -139,6 +139,7 @@ tests = testGroup "Yamaarashi Suite"
       ]
   , testGroup "Yamaarashi.Sandbox.Bwrap"
       [ testProperty "pure argument builders for bwrap and systemd-run scope" prop_bwrap_pure_arg_builders
+      , testProperty "buildSystemdScopeWrapper formats cgroup slice and allowed cpus" prop_bwrap_systemd_scope_wrapper
       , testProperty "decideAdmission respects battery, governor pause, and MPL cap" prop_bwrap_admission_decision
       , testProperty "live bubblewrap cage enforces read-only filesystem on host writes" prop_bwrap_live_cage_isolation
       ]
@@ -190,6 +191,7 @@ tests = testGroup "Yamaarashi Suite"
       , testProperty "cycle rejection on in-place edit" prop_store_cycle_rejection
       , testProperty "priority cascade ordering in nextReadyPackets" prop_store_priority_cascade_ordering
       , testProperty "supersede and cancel semantics" prop_store_supersede_and_cancel
+      , testProperty "foreign-key safe packet auto-upsert for custom arc and campaign" prop_store_custom_arc_fk_safe
       ]
   , testGroup "Yamaarashi.Daemon.Lease"
       [ testProperty "triage digest batching and packet quarantine" prop_lease_triage_digest
@@ -1376,6 +1378,24 @@ prop_store_supersede_and_cancel = property $ do
     Just r  -> Store.prState r === Store.StatePending
     Nothing -> failure
 
+prop_store_custom_arc_fk_safe :: Property
+prop_store_custom_arc_fk_safe = property $ do
+  tmpRoot <- evalIO Directory.getTemporaryDirectory
+  t <- evalIO CPUTime.getCPUTime
+  let testDir = tmpRoot </> ("store-fk-test-" ++ show t)
+      dbPath = testDir </> "daemon.sqlite3"
+  evalIO $ Store.initDaemonStore dbPath
+  let pkt = Store.PacketRecord "PKT-CUSTOM" "ARC-CUSTOM-FK" "CAMP-CUSTOM-FK" "/repo" "p.dhall" "{}" 1 1 Store.StatePending "Role" Nothing 0 1 Nothing []
+  res <- evalIO $ Store.submitPacket dbPath pkt
+  res === Right ()
+
+  mPkt <- evalIO $ Store.getPacket dbPath "PKT-CUSTOM"
+  case mPkt of
+    Just p -> do
+      Store.prArcId p === "ARC-CUSTOM-FK"
+      Store.prCampaignId p === "CAMP-CUSTOM-FK"
+    Nothing -> failure
+
 prop_lease_triage_digest :: Property
 prop_lease_triage_digest = property $ do
   tmpRoot <- evalIO Directory.getTemporaryDirectory
@@ -1447,6 +1467,22 @@ prop_bwrap_pure_arg_builders = property $ do
   assert ("-p" `elem` scopeArgs)
   assert ("AllowedCPUs=0-3" `elem` scopeArgs)
   assert ("bwrap" `elem` scopeArgs)
+
+prop_bwrap_systemd_scope_wrapper :: Property
+prop_bwrap_systemd_scope_wrapper = property $ do
+  let cfg = (Bwrap.defaultBwrapConfig "/tmp/wt")
+        { Bwrap.bwAllowedCpus = Just "0-3"
+        , Bwrap.bwMemoryHigh  = "16G"
+        }
+      wrapped = Bwrap.buildSystemdScopeWrapper cfg ["yamaarashi-exec", "run", "test.dhall"]
+  assert ("--user" `elem` wrapped)
+  assert ("--scope" `elem` wrapped)
+  assert ("--slice=builds.slice" `elem` wrapped)
+  assert ("AllowedCPUs=0-3" `elem` wrapped)
+  assert ("MemoryHigh=16G" `elem` wrapped)
+  assert ("MemorySwapMax=0" `elem` wrapped)
+  let trailing = dropWhile (/= "--") wrapped
+  trailing === ["--", "yamaarashi-exec", "run", "test.dhall"]
 
 prop_bwrap_admission_decision :: Property
 prop_bwrap_admission_decision = property $ do

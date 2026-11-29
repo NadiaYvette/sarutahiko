@@ -6,7 +6,7 @@ module Main (main) where
 
 import Control.Concurrent (forkFinally, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, bracket, throwIO, try)
-import Control.Monad (filterM, forM, forM_, when)
+import Control.Monad (filterM, forM, forM_, void, when)
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BSL
 import Data.Int (Int64)
@@ -41,11 +41,19 @@ import Utai
   , Message (..)
   , ModelOptions (..)
   , ProviderProfile (..)
+  , RateLimitMeta (..)
   , Role (..)
-  , callOpenAIWithFallback
+  , callOpenAIWithFallbackMeta
   , defaultModelOptions
   , omnirouteProfile
   , opencodeProfile
+  )
+import qualified Yamaarashi.Daemon.Lease as Lease
+import qualified Yamaarashi.Daemon.Store as Store
+import Yamaarashi.Sandbox.Bwrap
+  ( BwrapConfig (..)
+  , defaultBwrapConfig
+  , runInBwrapCage
   )
 import Yamaarashi.Flow.Ledger
   ( initTaskLedger
@@ -1279,14 +1287,23 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
       fallbackProfiles = [primaryProfile, opencodeProfile]
 
       queryWithBackoff backoffAttempt maxBackoffs = do
-        mRes <- callOpenAIWithFallback fallbackProfiles req
+        (mRes, meta) <- callOpenAIWithFallbackMeta fallbackProfiles req
+        let recordMeta retrySec remReq = do
+              Store.initDaemonStore dbPath
+              void $ Lease.recordRateLimitMeta dbPath (profileName primaryProfile) retrySec remReq
+        when (meta /= mempty) $ do
+          recordMeta (rlRetryAfterSec meta) (rlRemainingReq meta)
         case mRes of
-          Left err | isRateLimited err && backoffAttempt < maxBackoffs -> do
-            let delaySec = 10 * (2 ^ (backoffAttempt - 1))
-            putStrLn $ "=== [yamaarashi-exec] HTTP 429 / Rate Limit detected. Delayed queue backoff: waiting " ++ show delaySec ++ "s (backoff " ++ show backoffAttempt ++ "/" ++ show maxBackoffs ++ ") ==="
-            logEvent dbPath tId "UTAI_RATE_LIMITED" ("Backoff " <> T.pack (show backoffAttempt) <> ": sleeping " <> T.pack (show delaySec) <> "s without tier escalation")
-            threadDelay (delaySec * 1000000)
-            queryWithBackoff (backoffAttempt + 1) maxBackoffs
+          Left err | isRateLimited err -> do
+            let delaySec = maybe (10 * (2 ^ (backoffAttempt - 1))) id (rlRetryAfterSec meta)
+            recordMeta (Just delaySec) (rlRemainingReq meta)
+            if backoffAttempt < maxBackoffs
+              then do
+                putStrLn $ "=== [yamaarashi-exec] HTTP 429 / Rate Limit detected. Delayed queue backoff: waiting " ++ show delaySec ++ "s (backoff " ++ show backoffAttempt ++ "/" ++ show maxBackoffs ++ ") ==="
+                logEvent dbPath tId "UTAI_RATE_LIMITED" ("Backoff " <> T.pack (show backoffAttempt) <> ": sleeping " <> T.pack (show delaySec) <> "s without tier escalation")
+                threadDelay (delaySec * 1000000)
+                queryWithBackoff (backoffAttempt + 1) maxBackoffs
+              else pure (Left err)
           Left err -> pure (Left err)
           Right resp -> pure (Right resp)
 
@@ -1456,39 +1473,103 @@ rollbackDiffSection wtDir patchFile (tool, lvl) = do
 runScriptStep :: Bool -> FilePath -> FilePath -> IO (Either Text Text)
 runScriptStep allowMetered wtDir scriptPath = do
   putStrLn $ "  -> Running task script: " ++ scriptPath
-  workerEnv <- buildWorkerEnv allowMetered
-  (code, outBs, errBs) <- readProcess (setEnv workerEnv (setWorkingDir wtDir (proc "sh" [scriptPath])))
-  case code of
-    ExitSuccess -> pure (Right "script")
-    ExitFailure c -> do
-      let errText = trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
-      pure (Left $ "Task script " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> errText)
+  mBwrapEnv <- lookupEnv "YAMAARASHI_BWRAP"
+  let useBwrap = mBwrapEnv == Just "1"
+  if useBwrap
+    then do
+      eRoot <- try (readProcess_ (proc "git" ["rev-parse", "--show-toplevel"])) :: IO (Either SomeException (BSL.ByteString, BSL.ByteString))
+      let repoRoot = case eRoot of
+            Right (rootOut, _) -> T.unpack (T.strip (TE.decodeUtf8 (BSC.toStrict rootOut)))
+            Left _             -> takeDirectory wtDir
+      hasRepoDist <- doesDirectoryExist (repoRoot </> "dist-newstyle")
+      hasWtDist <- doesDirectoryExist (wtDir </> "dist-newstyle")
+      let extraPaths = [ repoRoot </> "dist-newstyle" | hasRepoDist ] ++ [ wtDir </> "dist-newstyle" | hasWtDist ]
+          bcfg = (defaultBwrapConfig wtDir)
+            { bwExtraRwPaths = extraPaths ++ bwExtraRwPaths (defaultBwrapConfig wtDir)
+            , bwAllowNetwork = allowMetered
+            }
+      (code, outText, errText) <- runInBwrapCage bcfg wtDir ["sh", scriptPath]
+      case code of
+        ExitSuccess -> pure (Right "script")
+        ExitFailure c -> do
+          let combined = trimErrorOutput (outText <> "\n" <> errText)
+          pure (Left $ "Task script (caged) " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> combined)
+    else do
+      workerEnv <- buildWorkerEnv allowMetered
+      (code, outBs, errBs) <- readProcess (setEnv workerEnv (setWorkingDir wtDir (proc "sh" [scriptPath])))
+      case code of
+        ExitSuccess -> pure (Right "script")
+        ExitFailure c -> do
+          let errText = trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
+          pure (Left $ "Task script " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> errText)
 
 -- | Execute task Go script via Go or Yaegi interpreter with quota firewall env.
 runYaegiStep :: Bool -> FilePath -> FilePath -> IO (Either Text Text)
 runYaegiStep allowMetered wtDir scriptPath = do
   putStrLn $ "  -> Running task Go script: " ++ scriptPath
-  workerEnv <- buildWorkerEnv allowMetered
+  mBwrapEnv <- lookupEnv "YAMAARASHI_BWRAP"
+  let useBwrap = mBwrapEnv == Just "1"
   mGo <- findExecutable "go"
-  case mGo of
-    Just goBin -> do
-      (code, outBs, errBs) <- readProcess (setEnv workerEnv (setWorkingDir wtDir (proc goBin ["run", scriptPath])))
-      case code of
-        ExitSuccess -> pure (Right "go")
-        ExitFailure c -> do
-          let errText = trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
-          pure (Left $ "Go script " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> errText)
-    Nothing -> do
-      mYaegi <- findExecutable "yaegi"
-      case mYaegi of
-        Just yaegiBin -> do
+  mYaegi <- findExecutable "yaegi"
+  case (mGo, mYaegi) of
+    (Just goBin, _) ->
+      if useBwrap
+        then do
+          eRoot <- try (readProcess_ (proc "git" ["rev-parse", "--show-toplevel"])) :: IO (Either SomeException (BSL.ByteString, BSL.ByteString))
+          let repoRoot = case eRoot of
+                Right (rootOut, _) -> T.unpack (T.strip (TE.decodeUtf8 (BSC.toStrict rootOut)))
+                Left _             -> takeDirectory wtDir
+          hasRepoDist <- doesDirectoryExist (repoRoot </> "dist-newstyle")
+          hasWtDist <- doesDirectoryExist (wtDir </> "dist-newstyle")
+          let extraPaths = [ repoRoot </> "dist-newstyle" | hasRepoDist ] ++ [ wtDir </> "dist-newstyle" | hasWtDist ]
+              bcfg = (defaultBwrapConfig wtDir)
+                { bwExtraRwPaths = extraPaths ++ bwExtraRwPaths (defaultBwrapConfig wtDir)
+                , bwAllowNetwork = allowMetered
+                }
+          (code, outText, errText) <- runInBwrapCage bcfg wtDir [goBin, "run", scriptPath]
+          case code of
+            ExitSuccess -> pure (Right "go")
+            ExitFailure c -> do
+              let combined = trimErrorOutput (outText <> "\n" <> errText)
+              pure (Left $ "Go script (caged) " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> combined)
+        else do
+          workerEnv <- buildWorkerEnv allowMetered
+          (code, outBs, errBs) <- readProcess (setEnv workerEnv (setWorkingDir wtDir (proc goBin ["run", scriptPath])))
+          case code of
+            ExitSuccess -> pure (Right "go")
+            ExitFailure c -> do
+              let errText = trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
+              pure (Left $ "Go script " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> errText)
+    (Nothing, Just yaegiBin) ->
+      if useBwrap
+        then do
+          eRoot <- try (readProcess_ (proc "git" ["rev-parse", "--show-toplevel"])) :: IO (Either SomeException (BSL.ByteString, BSL.ByteString))
+          let repoRoot = case eRoot of
+                Right (rootOut, _) -> T.unpack (T.strip (TE.decodeUtf8 (BSC.toStrict rootOut)))
+                Left _             -> takeDirectory wtDir
+          hasRepoDist <- doesDirectoryExist (repoRoot </> "dist-newstyle")
+          hasWtDist <- doesDirectoryExist (wtDir </> "dist-newstyle")
+          let extraPaths = [ repoRoot </> "dist-newstyle" | hasRepoDist ] ++ [ wtDir </> "dist-newstyle" | hasWtDist ]
+              bcfg = (defaultBwrapConfig wtDir)
+                { bwExtraRwPaths = extraPaths ++ bwExtraRwPaths (defaultBwrapConfig wtDir)
+                , bwAllowNetwork = allowMetered
+                }
+          (code, outText, errText) <- runInBwrapCage bcfg wtDir [yaegiBin, "run", scriptPath]
+          case code of
+            ExitSuccess -> pure (Right "yaegi")
+            ExitFailure c -> do
+              let combined = trimErrorOutput (outText <> "\n" <> errText)
+              pure (Left $ "Yaegi script (caged) " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> combined)
+        else do
+          workerEnv <- buildWorkerEnv allowMetered
           (code, outBs, errBs) <- readProcess (setEnv workerEnv (setWorkingDir wtDir (proc yaegiBin ["run", scriptPath])))
           case code of
             ExitSuccess -> pure (Right "yaegi")
             ExitFailure c -> do
               let errText = trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
               pure (Left $ "Yaegi script " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> errText)
-        Nothing -> pure (Left "Go executor requested, but neither 'go' nor 'yaegi' was found in PATH.")
+    (Nothing, Nothing) ->
+      pure (Left "Go executor requested, but neither 'go' nor 'yaegi' was found in PATH.")
 
 -- | Delegate task execution to a spawned Hermes leaf worker agent.
 runHermesStep :: FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either Text Text)

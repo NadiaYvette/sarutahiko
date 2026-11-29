@@ -92,6 +92,15 @@ recordRateLimitMeta dbPath provider mRetryAfter mRemaining = withStoreDb dbPath 
               in (ep, ep)
             else (nowEpoch, nowEpoch)
 
+  SQLite.exec db
+    "CREATE TABLE IF NOT EXISTS provider_leases (\
+    \  provider TEXT PRIMARY KEY,\
+    \  remaining_req INT NOT NULL DEFAULT 0,\
+    \  reset_epoch INT NOT NULL DEFAULT 0,\
+    \  backoff_until_epoch INT NOT NULL DEFAULT 0,\
+    \  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\
+    \);"
+
   stmt <- SQLite.prepare db
     "INSERT INTO provider_leases (provider, remaining_req, reset_epoch, backoff_until_epoch, updated_at) \
     \VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) \
@@ -122,6 +131,15 @@ recordRateLimitMeta dbPath provider mRetryAfter mRemaining = withStoreDb dbPath 
 setManualResumeAt :: FilePath -> Text -> UTCTime -> IO ()
 setManualResumeAt dbPath provider resumeUtc = withStoreDb dbPath $ \db -> do
   let resumeEpoch = floor (utcTimeToPOSIXSeconds resumeUtc) :: Int64
+  SQLite.exec db
+    "CREATE TABLE IF NOT EXISTS provider_leases (\
+    \  provider TEXT PRIMARY KEY,\
+    \  remaining_req INT NOT NULL DEFAULT 0,\
+    \  reset_epoch INT NOT NULL DEFAULT 0,\
+    \  backoff_until_epoch INT NOT NULL DEFAULT 0,\
+    \  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\
+    \);"
+
   stmt <- SQLite.prepare db
     "INSERT INTO provider_leases (provider, remaining_req, reset_epoch, backoff_until_epoch, updated_at) \
     \VALUES (?, 1, ?, ?, CURRENT_TIMESTAMP) \
@@ -204,6 +222,14 @@ armOneShotWakeup unitPrefix utc =
 -- | List all active leases in the database.
 listLeases :: FilePath -> IO [LeaseState]
 listLeases dbPath = withStoreDb dbPath $ \db -> do
+  SQLite.exec db
+    "CREATE TABLE IF NOT EXISTS provider_leases (\
+    \  provider TEXT PRIMARY KEY,\
+    \  remaining_req INT NOT NULL DEFAULT 0,\
+    \  reset_epoch INT NOT NULL DEFAULT 0,\
+    \  backoff_until_epoch INT NOT NULL DEFAULT 0,\
+    \  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\
+    \);"
   stmt <- SQLite.prepare db
     "SELECT provider, remaining_req, reset_epoch, backoff_until_epoch, updated_at FROM provider_leases;"
   go stmt []

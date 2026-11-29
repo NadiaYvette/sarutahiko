@@ -26,7 +26,9 @@ import Control.Concurrent
   ( MVar
   , forkFinally
   , forkIO
+  , killThread
   , newEmptyMVar
+  , takeMVar
   , threadDelay
   , tryPutMVar
   , tryTakeMVar
@@ -40,7 +42,7 @@ import Control.Concurrent.STM
   , writeTVar
   )
 import Control.Exception (SomeException, bracket, try)
-import Control.Monad (forM_, void, when)
+import Control.Monad (forM, forM_, unless, void, when)
 import Data.Aeson
   ( FromJSON (..)
   , ToJSON (..)
@@ -69,9 +71,10 @@ import System.Directory
   , listDirectory
   , removeFile
   )
-import System.Environment (getArgs, getExecutablePath, lookupEnv)
+import System.Environment (getArgs, getEnvironment, getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..), exitFailure, exitSuccess, exitWith)
 import System.FilePath (takeBaseName, takeDirectory, (</>))
+import System.Timeout (timeout)
 import System.Posix.Files (setFileMode)
 import System.Posix.Signals
   ( Handler (Catch, Ignore)
@@ -90,6 +93,7 @@ import Yamaarashi.Campaign.Unfold
   ( CampaignArc (..)
   , CampaignMatrix (..)
   , UnfoldedLeafPacket (..)
+  , emitPacketYaml
   , loadCampaignMatrix
   , unfoldCampaignMatrix
   )
@@ -126,9 +130,15 @@ import Yamaarashi.Flow.PacketCodec
   ( TaskPacket (..)
   , decodePacketResilient
   )
+import Yamaarashi.Flow.PathDiscovery
+  ( getPendingQueueDir
+  )
 import Yamaarashi.Sandbox.Bwrap
   ( AdmissionDecision (..)
+  , BwrapConfig (..)
   , ResourceSnapshot (..)
+  , buildSystemdScopeWrapper
+  , defaultBwrapConfig
   , decideAdmission
   , queryResourceGovernor
   )
@@ -366,12 +376,13 @@ runDaemonServer cfg = do
       Socket.close s
       void (try (removeFile sockPath) :: IO (Either SomeException ()))
     )
-    (\serverSock -> do
-      -- 1. Fork socket listener thread
-      _listenerTid <- forkIO $ socketListenerLoop serverSock cfg currentMplVar activeWorkersVar isDrainingVar wakeSignal
-
-      -- 2. Run scheduler dispatch loop on main thread
-      schedulerDispatchLoop cfg currentMplVar activeWorkersVar isDrainingVar wakeSignal shutdownSignal
+    (\serverSock ->
+      bracket
+        (forkIO $ socketListenerLoop serverSock cfg currentMplVar activeWorkersVar isDrainingVar wakeSignal)
+        killThread
+        (\_listenerTid ->
+          schedulerDispatchLoop cfg currentMplVar activeWorkersVar isDrainingVar wakeSignal shutdownSignal
+        )
     )
 
 ---------------------------------------------------------------------------------
@@ -551,21 +562,46 @@ socketListenerLoop serverSock cfg mplVar _activeVar drainVar wakeSignal = go
                   Left err -> pure (RespError ("Failed to unfold campaign matrix: " <> err))
                   Right arcMap -> do
                     allExisting <- listAllPackets (dcDbPath cfg)
-                    let leafPkts = [ (aId, p) | (aId, pkts) <- Map.toList arcMap, p <- pkts ]
-                        newNodes = [ (ulpId p, PacketNode (ulpId p) "." path (ulpDependsOn p) StatusPending "") | (_, p) <- leafPkts ]
+                    let repoRoot = takeDirectory (takeDirectory (dcDbPath cfg))
+                        genDir = repoRoot </> ".yamaarashi" </> "campaign-packets" </> T.unpack (matrixId matrix)
+                    createDirectoryIfMissing True genDir
+                    pendingDir <- getPendingQueueDir
+
+                    leafPktsWithPaths <- forM (Map.toList arcMap) $ \(aId, pkts) ->
+                      forM pkts $ \p -> do
+                        let pIdStr = T.unpack (ulpId p)
+                            pendingDhall = pendingDir </> (pIdStr ++ ".dhall")
+                            pendingYaml  = pendingDir </> (pIdStr ++ ".yaml")
+                        hasDhall <- doesFileExist pendingDhall
+                        hasYaml  <- doesFileExist pendingYaml
+                        concretePath <- if hasDhall
+                          then pure pendingDhall
+                          else if hasYaml
+                            then pure pendingYaml
+                            else do
+                              let isDhall = "let " `T.isPrefixOf` T.strip (ulpRawPacketYaml p) || ("--" `T.isPrefixOf` T.strip (ulpRawPacketYaml p) && "let " `T.isInfixOf` ulpRawPacketYaml p)
+                                  ext = if isDhall then ".dhall" else ".yaml"
+                                  outFile = genDir </> (pIdStr ++ ext)
+                                  content = if T.null (ulpRawPacketYaml p) then emitPacketYaml p else ulpRawPacketYaml p
+                              TIO.writeFile outFile content
+                              pure outFile
+                        pure (aId, p, concretePath)
+
+                    let flatLeafs = concat leafPktsWithPaths
+                        newNodes = [ (ulpId p, PacketNode (ulpId p) (T.pack (ulpRepoDir p)) cPath (ulpDependsOn p) StatusPending "") | (_, p, cPath) <- flatLeafs ]
                         nodeMap0 = Map.fromList [ (prPacketId p, PacketNode (prPacketId p) (prRepoDir p) (prPacketPath p) (prDeps p) StatusPending "") | p <- allExisting ]
                         fullNodeMap = Map.union (Map.fromList newNodes) nodeMap0
                         cycles = detectCycles (WorkDagState fullNodeMap)
                     if not (null cycles)
                       then pure (RespError ("ERR_CYCLE: campaign matrix contains cycle: " <> T.pack (show cycles)))
                       else do
-                        forM_ leafPkts $ \(aId, p) -> do
+                        forM_ flatLeafs $ \(aId, p, cPath) -> do
                           let pktRec = PacketRecord
                                 { prPacketId       = ulpId p
                                 , prArcId          = aId
                                 , prCampaignId     = matrixId matrix
-                                , prRepoDir        = "."
-                                , prPacketPath     = path
+                                , prRepoDir        = T.pack (ulpRepoDir p)
+                                , prPacketPath     = cPath
                                 , prSpecJson       = ulpRawPacketYaml p
                                 , prPriority       = 5
                                 , prPertMostLikely = ulpRunBudgetSeconds p `div` 60
@@ -677,8 +713,7 @@ schedulerDispatchLoop cfg mplVar activeVar drainVar wakeSignal shutdownSignal = 
                 _ -> do
                   stepDispatch
                   -- Wait on wakeSignal with 2s passive timeout
-                  _ <- tryTakeMVar wakeSignal
-                  threadDelay 2000000
+                  void (timeout 2000000 (takeMVar wakeSignal))
                   loop
 
     isJust (Just _) = True
@@ -707,21 +742,21 @@ schedulerDispatchLoop cfg mplVar activeVar drainVar wakeSignal shutdownSignal = 
         DeferSpawn _reason -> do
           -- Soft throttle or governor pause
           pure ()
-        AdmitSlot effMpl _cpus _tmpDir -> do
+        AdmitSlot effMpl cpus tmpDir -> do
           let availableSlots = max 0 (effMpl - activeCount)
           when (availableSlots > 0 && not draining) $ do
             readyPackets <- nextReadyPackets (dcDbPath cfg)
             forM_ (take availableSlots readyPackets) $ \pkt -> do
-              spawnWorkerSlot pkt
+              spawnWorkerSlot cpus tmpDir pkt
 
-    spawnWorkerSlot pkt = do
+    spawnWorkerSlot cpus tmpDir pkt = do
       let pid = prPacketId pkt
       atomically $ modifyTVar' activeVar (Map.insert pid 1)
       setPacketState (dcDbPath cfg) pid StateRunning
 
       void $ forkFinally
         (do
-          (workerExe, workerArgs) <- case dcWorkerCmd cfg of
+          (finalExe, finalArgs) <- case dcWorkerCmd cfg of
             Just cmd -> pure (cmd, [prPacketPath pkt])
             Nothing  -> do
               selfPath <- getExecutablePath
@@ -734,11 +769,28 @@ schedulerDispatchLoop cfg mplVar activeVar drainVar wakeSignal shutdownSignal = 
                   case mPath of
                     Just p  -> pure p
                     Nothing -> pure "yamaarashi-exec"
-              pure (exePath, ["run", prPacketPath pkt])
+              let rawArgs = ["run", prPacketPath pkt]
+              if dcNoSystemd cfg
+                then pure (exePath, rawArgs)
+                else do
+                  mSr <- findExecutable "systemd-run"
+                  case mSr of
+                    Just _srBin -> do
+                      let bcfg = (defaultBwrapConfig ".")
+                            { bwAllowedCpus = if T.null cpus then Nothing else Just cpus
+                            }
+                          wrapped = buildSystemdScopeWrapper bcfg (exePath : rawArgs)
+                      case wrapped of
+                        (wExe : wArgs) -> pure (wExe, wArgs)
+                        []             -> pure (exePath, rawArgs)
+                    Nothing -> pure (exePath, rawArgs)
 
-          let procConf = P.setCreateGroup True
+          curEnv <- getEnvironment
+          let procEnv = ("TMPDIR", tmpDir) : filter (\(k, _) -> k /= "TMPDIR") curEnv
+              procConf = P.setCreateGroup True
                        $ P.setStderr P.byteStringOutput
-                       $ P.proc workerExe workerArgs
+                       $ P.setEnv procEnv
+                       $ P.proc finalExe finalArgs
 
           p <- P.startProcess procConf
           mPid <- P.getPid p
@@ -750,24 +802,25 @@ schedulerDispatchLoop cfg mplVar activeVar drainVar wakeSignal shutdownSignal = 
           setPacketPid (dcDbPath cfg) pid Nothing
           pure (code, errBs)
         )
-        (\case
-          Right (ExitSuccess, _) -> do
-            setPacketState (dcDbPath cfg) pid StateCompleted
-            atomically $ modifyTVar' activeVar (Map.delete pid)
-            void (tryPutMVar wakeSignal ())
-          Right (ExitFailure _c, errBs) -> do
-            let errTxt = TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict errBs)
-                errLines = reverse (take 30 (reverse (T.lines errTxt)))
-            setPacketState (dcDbPath cfg) pid StateBlockedTriage
-            void $ recordTriageDigest (dcDbPath cfg) pid "WorkerExecutionFailed" errLines [] ""
-            atomically $ modifyTVar' activeVar (Map.delete pid)
-            void (tryPutMVar wakeSignal ())
-          Left (ex :: SomeException) -> do
-            let errLines = [T.pack (show ex)]
-            setPacketState (dcDbPath cfg) pid StateBlockedTriage
-            void $ recordTriageDigest (dcDbPath cfg) pid "WorkerException" errLines [] ""
-            atomically $ modifyTVar' activeVar (Map.delete pid)
-            void (tryPutMVar wakeSignal ())
+        (\res -> do
+          mCur <- getPacket (dcDbPath cfg) pid
+          let isTerminal = case mCur of
+                Just cur -> prState cur `elem` [StateCanceled, StateSuperseded]
+                Nothing  -> False
+          atomically $ modifyTVar' activeVar (Map.delete pid)
+          void (tryPutMVar wakeSignal ())
+          unless isTerminal $ case res of
+            Right (ExitSuccess, _) ->
+              setPacketState (dcDbPath cfg) pid StateCompleted
+            Right (ExitFailure _c, errBs) -> do
+              let errTxt = TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict errBs)
+                  errLines = reverse (take 30 (reverse (T.lines errTxt)))
+              setPacketState (dcDbPath cfg) pid StateBlockedTriage
+              void $ recordTriageDigest (dcDbPath cfg) pid "WorkerExecutionFailed" errLines [] ""
+            Left (ex :: SomeException) -> do
+              let errLines = [T.pack (show ex)]
+              setPacketState (dcDbPath cfg) pid StateBlockedTriage
+              void $ recordTriageDigest (dcDbPath cfg) pid "WorkerException" errLines [] ""
         )
 
 ---------------------------------------------------------------------------------
