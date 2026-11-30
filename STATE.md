@@ -8,15 +8,24 @@ Reset Rule: Fresh sessions read `PLAN.md` for roadmap invariants and this file f
 
 ## 1. Operational Metadata
 
-* **Timestamp:** 2026-11-29T18:15:00+01:00
+* **Timestamp:** 2026-12-01T00:22:00+01:00
 * **Git Branch:** `master`
-* **HEAD Commit:** `8e304bb` (*Q02 Closing Seal: FK-Safe Arc Upsert, Matrix Leaf Materialization, Cgroup Scope Cage, Utai->Lease Feedback, and Cancel/Wake Hardening*)
+* **HEAD Commit:** `9995953` (*Q02 Micro-Seal & Utai Kilo.ai Free Gateway: Fix systemd-run srBin Invocation, Optional Auth Header, Heterogeneous Fallback Model Selection, and Reasoning Token Accounting*)
 * **Toolchain:** GHC 9.12.2 / Cabal 3.18.1.0, `GHC2024`, zero warnings (`-Wall -Werror`)
 * **Worktree Health:** Clean
 
 ---
 
 ## 2. Recent Completed Actions
+
+1. **Executed Task Packet `TP-YAMA-Q02-007` (`9995953`):**
+   - **Systemd-run Binary Hotfix (`Control.hs`):** Extracted pure helper `wrapWithSystemd :: Bool -> Maybe FilePath -> Text -> FilePath -> [String] -> (FilePath, [String])` (exported for tests), correcting the invocation so `srBin` (e.g. `"/usr/bin/systemd-run"`) is executed with `buildSystemdScopeWrapper` arguments rather than treating `"--user"` as the executable.
+   - **Kilo.ai Free Gateway & Wire Codec Expansion (`Utai`):**
+     * Added and exported `kiloProfile :: Maybe Text -> ProviderProfile` targeting `https://api.kilo.ai/api/gateway` with `particle-ai/particle-1:free`.
+     * In `Utai.Client`: omitted `Authorization` header when `profileApiKey` is empty, passed `"--noproxy", "*"` to `curl` to bypass ambient proxies, and dynamically rewrote `reqModel` to fallback profile primary models in `callOpenAIWithFallbackMeta`.
+     * In `Utai.Wire`: parsed `completion_tokens_details.reasoning_tokens` and `prompt_tokens_details.{cached_tokens,cache_write_tokens}` into `Usage`.
+     * In `app/Main.hs`: appended `kiloProfile Nothing` to `fallbackProfiles` in `runUtaiStep`.
+   - **Verification:** Unit tests added in `utai` (`prop_wire_kilo_response_decoding`) and `yamaarashi-flow` (`prop_control_wrap_with_systemd`), verified via `yamaarashi-v3-gate` with 100% frozen gate and anti-stub passes, merged to `master`, and reinstalled `~/.local/bin/{yamaarashi,yamaarashi-exec}`.
 
 1. **Executed Task Packet `TP-YAMA-Q02-006` (`8e304bb`):**
    - **FK-Safe Arc Upsert (`Store.hs`):** In `submitPacket`, auto-upserts parent campaign and arc records using `INSERT OR IGNORE` inside `BEGIN IMMEDIATE TRANSACTION;` so packets with explicit or custom `arcId` values succeed unconditionally under SQLite `PRAGMA foreign_keys=ON;`.
