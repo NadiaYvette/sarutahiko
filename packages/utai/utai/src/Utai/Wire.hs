@@ -91,12 +91,28 @@ decodeChatCompletionResp bs = do
       let getInt k = case Map.lookup k uObj of
             Just [TkInt n] -> fromIntegral n
             _              -> 0
+          getIntFrom m k = case Map.lookup k m of
+            Just [TkInt n] -> fromIntegral n
+            _              -> 0
+
+      promptTokensDetails <- case Map.lookup "prompt_tokens_details" uObj of
+        Just ptdTokens -> case extractObjectFields ptdTokens of
+          Right pObj -> pure pObj
+          Left _     -> pure Map.empty
+        Nothing -> pure Map.empty
+
+      compTokensDetails <- case Map.lookup "completion_tokens_details" uObj of
+        Just ctdTokens -> case extractObjectFields ctdTokens of
+          Right cObj -> pure cObj
+          Left _     -> pure Map.empty
+        Nothing -> pure Map.empty
+
       Right Usage
         { usageInputTokens      = getInt "prompt_tokens"
         , usageOutputTokens     = getInt "completion_tokens"
-        , usageCacheReadTokens  = 0
-        , usageCacheWriteTokens = 0
-        , usageReasoningTokens  = 0
+        , usageCacheReadTokens  = getIntFrom promptTokensDetails "cached_tokens"
+        , usageCacheWriteTokens = getIntFrom promptTokensDetails "cache_write_tokens"
+        , usageReasoningTokens  = getIntFrom compTokensDetails "reasoning_tokens"
         }
     Nothing -> Right mempty
 

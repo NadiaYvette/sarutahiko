@@ -19,6 +19,7 @@ module Yamaarashi.Daemon.Control
   , renderDagAscii
   , renderDagDot
   , parseDaemonArgs
+  , wrapWithSystemd
   , runCli
   ) where
 
@@ -770,20 +771,8 @@ schedulerDispatchLoop cfg mplVar activeVar drainVar wakeSignal shutdownSignal = 
                     Just p  -> pure p
                     Nothing -> pure "yamaarashi-exec"
               let rawArgs = ["run", prPacketPath pkt]
-              if dcNoSystemd cfg
-                then pure (exePath, rawArgs)
-                else do
-                  mSr <- findExecutable "systemd-run"
-                  case mSr of
-                    Just _srBin -> do
-                      let bcfg = (defaultBwrapConfig ".")
-                            { bwAllowedCpus = if T.null cpus then Nothing else Just cpus
-                            }
-                          wrapped = buildSystemdScopeWrapper bcfg (exePath : rawArgs)
-                      case wrapped of
-                        (wExe : wArgs) -> pure (wExe, wArgs)
-                        []             -> pure (exePath, rawArgs)
-                    Nothing -> pure (exePath, rawArgs)
+              mSr <- if dcNoSystemd cfg then pure Nothing else findExecutable "systemd-run"
+              pure (wrapWithSystemd (dcNoSystemd cfg) mSr cpus exePath rawArgs)
 
           curEnv <- getEnvironment
           let procEnv = ("TMPDIR", tmpDir) : filter (\(k, _) -> k /= "TMPDIR") curEnv
@@ -828,6 +817,19 @@ schedulerDispatchLoop cfg mplVar activeVar drainVar wakeSignal shutdownSignal = 
 ---------------------------------------------------------------------------------
 
 -- | Unified CLI entrypoint for yamaarashi subcommand dispatcher.
+-- | Pure helper resolving worker executable and wrapper arguments under optional systemd scope cage.
+wrapWithSystemd :: Bool -> Maybe FilePath -> Text -> FilePath -> [String] -> (FilePath, [String])
+wrapWithSystemd noSystemd mSrBin cpus exePath rawArgs =
+  if noSystemd
+    then (exePath, rawArgs)
+    else case mSrBin of
+      Just srBin ->
+        let bcfg = (defaultBwrapConfig ".")
+              { bwAllowedCpus = if T.null cpus then Nothing else Just cpus
+              }
+        in (srBin, buildSystemdScopeWrapper bcfg (exePath : rawArgs))
+      Nothing -> (exePath, rawArgs)
+
 runCli :: IO ()
 runCli = do
   setLocaleEncoding utf8

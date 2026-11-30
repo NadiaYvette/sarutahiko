@@ -20,6 +20,7 @@ module Utai.Types
   , opencodeProfile
   , kaggleProfile
   , aiStudioProfile
+  , kiloProfile
 
     -- * Rate Limiting & Passive Leases
   , RateLimitMeta (..)
@@ -107,5 +108,16 @@ kaggleProfile = ProviderProfile
   , profileApiKey  = "sk-kaggle-local"
   , profileModels  =
       [ "gemma4:A12B"
+      ]
+  }
+
+-- | Kilo.ai free gateway targeting https://api.kilo.ai/api/gateway
+kiloProfile :: Maybe Text -> ProviderProfile
+kiloProfile mKey = ProviderProfile
+  { profileName    = "kilo"
+  , profileBaseUrl = "https://api.kilo.ai/api/gateway"
+  , profileApiKey  = maybe "" id mKey
+  , profileModels  =
+      [ "particle-ai/particle-1:free"
       ]
   }

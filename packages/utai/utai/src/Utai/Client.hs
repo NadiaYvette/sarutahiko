@@ -61,18 +61,24 @@ callOpenAIWithMetaAndTimeout maxSec connectSec profile req = do
   (headerFile, headerHandle) <- openBinaryTempFile tmpDir "utai-headers.txt"
   hClose headerHandle
   let url = T.unpack (profileBaseUrl profile <> "/chat/completions")
-      authHeader = "Authorization: Bearer " <> T.unpack (profileApiKey profile)
+      authArgs =
+        if T.null (profileApiKey profile)
+          then []
+          else ["-H", "Authorization: Bearer " <> T.unpack (profileApiKey profile)]
       bodyBytes = encodeChatCompletionReq req
       args =
         [ "-s"
         , "-S"
+        , "--noproxy", "*"
         , "-D", headerFile
         , "--connect-timeout", show connectSec
         , "--max-time", show maxSec
         , "-X", "POST"
         , url
-        , "-H", authHeader
-        , "-H", "Content-Type: application/json"
+        ]
+        ++ authArgs
+        ++
+        [ "-H", "Content-Type: application/json"
         , "--data-binary", "@-"
         ]
       p = setStdin (byteStringInput (BSL.fromStrict bodyBytes)) (proc "curl" args)
@@ -131,7 +137,13 @@ callOpenAIWithFallbackMeta profiles req = go mempty profiles
   where
     go lastMeta [] = pure (Left "All provider profiles exhausted in fallback chain.", lastMeta)
     go lastMeta (p:ps) = do
-      (res, meta) <- callOpenAIWithMeta p req
+      let reqForProfile =
+            if reqModel req `elem` profileModels p
+              then req
+              else case profileModels p of
+                (m:_) -> req { reqModel = m }
+                []    -> req
+      (res, meta) <- callOpenAIWithMeta p reqForProfile
       let currentMeta = if meta == mempty then lastMeta else meta
       case res of
         Right resp -> pure (Right resp, currentMeta)

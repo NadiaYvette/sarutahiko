@@ -48,6 +48,7 @@ tests = testGroup "Yamaarashi Flow Scheduler"
   , testProperty "Pure DAG renderers produce ASCII tree and Graphviz DOT with semantic colors" prop_pure_dag_renderers
   , testProperty "Daemon end-to-end worker execution, triage inbox digest, and status rendering" prop_control_daemon_worker_execution
   , testProperty "Daemon worker cancellation preserves StateCanceled with zero triage digest" prop_control_cancel_preserves_canceled
+  , testProperty "Worker systemd scope wrapper resolves binary and scope arguments" prop_control_wrap_with_systemd
   , testProperty "CLI daemon args parsing obeys options" prop_cli_parse_daemon_args
   ]
 
@@ -622,6 +623,22 @@ prop_control_cancel_preserves_canceled = withTests 5 $ property $ do
     triageEx <- doesFileExist triageFile
     when triageEx $
       error "Spurious triage bundle created for canceled packet!"
+
+prop_control_wrap_with_systemd :: Property
+prop_control_wrap_with_systemd = property $ do
+  let (exe1, args1) = Ctl.wrapWithSystemd False (Just "/usr/bin/systemd-run") "0-3" "/path/to/yamaarashi-exec" ["run", "packet.dhall"]
+  exe1 === "/usr/bin/systemd-run"
+  take 1 args1 === ["--user"]
+  diff (any (== "/path/to/yamaarashi-exec") args1) (==) True
+
+  let (exe2, args2) = Ctl.wrapWithSystemd True (Just "/usr/bin/systemd-run") "0-3" "/path/to/yamaarashi-exec" ["run", "packet.dhall"]
+  exe2 === "/path/to/yamaarashi-exec"
+  args2 === ["run", "packet.dhall"]
+
+  let (exe3, args3) = Ctl.wrapWithSystemd False Nothing "0-3" "/path/to/yamaarashi-exec" ["run", "packet.dhall"]
+  exe3 === "/path/to/yamaarashi-exec"
+  args3 === ["run", "packet.dhall"]
+
 
 
 

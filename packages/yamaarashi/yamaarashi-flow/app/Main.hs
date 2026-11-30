@@ -47,6 +47,7 @@ import Utai
   , defaultModelOptions
   , omnirouteProfile
   , opencodeProfile
+  , kiloProfile
   )
 import qualified Yamaarashi.Daemon.Lease as Lease
 import qualified Yamaarashi.Daemon.Store as Store
@@ -1284,7 +1285,7 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
         , reqOptions  = defaultModelOptions { optMaxTokens = Just 32768 }
         }
       primaryProfile = omnirouteProfile { profileModels = [targetModel] }
-      fallbackProfiles = [primaryProfile, opencodeProfile]
+      fallbackProfiles = [primaryProfile, opencodeProfile, kiloProfile Nothing]
 
       queryWithBackoff backoffAttempt maxBackoffs = do
         (mRes, meta) <- callOpenAIWithFallbackMeta fallbackProfiles req

@@ -35,6 +35,7 @@ tests = testGroup "utai"
   , testGroup "Wire Codecs"
       [ testProperty "Wire: Request serialization produces valid JSON format" prop_wire_request_serialization
       , testProperty "Wire: Response decoding extracts content and usage" prop_wire_response_decoding
+      , testProperty "Wire: Kilo.ai decoding extracts reasoning and cache tokens" prop_wire_kilo_response_decoding
       ]
   , testGroup "Carrier Parity"
       [ testProperty "Dual Carrier Parity: Tagless MockModelT matches Effectful runModelAPIMock" prop_carrier_parity
@@ -173,6 +174,27 @@ prop_wire_response_decoding = property $ do
       diff (respStopReason resp) (==) StopCompleted
       diff (usageInputTokens (respUsage resp)) (==) 12
       diff (usageOutputTokens (respUsage resp)) (==) 24
+
+prop_wire_kilo_response_decoding :: Property
+prop_wire_kilo_response_decoding = property $ do
+  let sampleJson =
+        "{\"id\":\"gen-1733000000-kilo\",\"object\":\"chat.completion\",\
+        \\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Kilo synthesis output\",\
+        \\"reasoning\":\"Detailed reasoning steps...\",\"reasoning_details\":[{\"text\":\"step1\"}]},\
+        \\"finish_reason\":\"stop\"}],\
+        \\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":80,\"total_tokens\":95,\
+        \\"prompt_tokens_details\":{\"cached_tokens\":5,\"cache_write_tokens\":3},\
+        \\"completion_tokens_details\":{\"reasoning_tokens\":58}}}"
+  case decodeChatCompletionResp sampleJson of
+    Left err -> annotate (T.unpack err) >> failure
+    Right resp -> do
+      diff (respContent resp) (==) "Kilo synthesis output"
+      diff (respStopReason resp) (==) StopCompleted
+      diff (usageInputTokens (respUsage resp)) (==) 15
+      diff (usageOutputTokens (respUsage resp)) (==) 80
+      diff (usageCacheReadTokens (respUsage resp)) (==) 5
+      diff (usageCacheWriteTokens (respUsage resp)) (==) 3
+      diff (usageReasoningTokens (respUsage resp)) (==) 58
 
 -- ----------------------------------------------------------------------------
 -- Carrier Parity: Tagless vs Effectful
