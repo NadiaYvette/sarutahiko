@@ -1352,10 +1352,18 @@ buildUtaiContext wtDir packet = do
       rel p = if take (length wtDir + 1) p == wtDir ++ "/"
                 then drop (length wtDir + 1) p
                 else p
-  pkgDirs <- filter (\p -> length p > 0) <$> listDirectory (wtDir </> "packages")
+  pkgDirs <- filter (\p -> length p > 0) <$> safeList (wtDir </> "packages")
   srcEntries <- mapM (\pd -> (pd,) <$> safeList (wtDir </> "packages" </> pd)) pkgDirs
   scriptEntries <- safeList (wtDir </> "scripts")
   topLevel <- safeList wtDir
+  seedEntries <- fmap concat $ forM (packetSeedFiles packet) $ \spStr -> do
+    let fp = wtDir </> spStr
+    ex <- doesFileExist fp
+    if ex
+      then do
+        t <- TIO.readFile fp
+        pure ["--- FILE: " <> T.pack spStr <> " ---", t]
+      else pure []
   targetPackLines <- mapM (\pd -> do
     let cab = wtDir </> "packages" </> pd
     fs <- safeList cab
@@ -1372,7 +1380,7 @@ buildUtaiContext wtDir packet = do
   let treeLines = concatMap (\(pd, fs) -> map (\f -> "packages/" ++ pd ++ "/" ++ rel f) fs) srcEntries
       scriptsLine = unwords (map rel (take 200 scriptEntries))
       topLine = unwords (map rel (take 100 topLevel))
-      cabalSection = concat targetPackLines
+      cabalSection = seedEntries ++ concat targetPackLines
   return $ T.unlines $ concat
     [ [ "## Repository Context (embedded; you cannot browse the worktree)"
       , ""
