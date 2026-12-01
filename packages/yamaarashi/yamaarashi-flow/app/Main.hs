@@ -25,6 +25,7 @@ import System.Directory
   , doesFileExist
   , findExecutable
   , listDirectory
+  , pathIsSymbolicLink
   , removeDirectoryRecursive
   , removeFile
   )
@@ -900,14 +901,21 @@ runTaskPacket cliAllowMetered path = do
     -- Step 2.5: Strip ephemeral paths before commit
     forM_ (packetEphemeralPaths packet) $ \ePath -> do
       let fullE = wtDir </> ePath
+      isSymRes <- try @SomeException (pathIsSymbolicLink fullE)
+      let isSym = case isSymRes of Right b -> b; Left _ -> False
       isDir <- doesDirectoryExist fullE
       isFile <- doesFileExist fullE
-      when isDir $ do
-        removeDirectoryRecursive fullE
-        putStrLn $ "=== [yamaarashi-exec] Stripped ephemeral directory: " ++ ePath ++ " ==="
-      when isFile $ do
-        removeFile fullE
-        putStrLn $ "=== [yamaarashi-exec] Stripped ephemeral file: " ++ ePath ++ " ==="
+      if isSym
+        then do
+          _ <- try @SomeException (removeFile fullE)
+          putStrLn $ "=== [yamaarashi-exec] Stripped ephemeral symlink: " ++ ePath ++ " ==="
+        else if isDir
+          then do
+            _ <- try @SomeException (removeDirectoryRecursive fullE)
+            putStrLn $ "=== [yamaarashi-exec] Stripped ephemeral directory: " ++ ePath ++ " ==="
+          else when isFile $ do
+            _ <- try @SomeException (removeFile fullE)
+            putStrLn $ "=== [yamaarashi-exec] Stripped ephemeral file: " ++ ePath ++ " ==="
       _ <- runProcess (setWorkingDir wtDir (proc "git" ["rm", "-rf", "--ignore-unmatch", ePath]))
       pure ()
 
