@@ -1,0 +1,1110 @@
+diff --git a/packages/yamaarashi/yamaarashi-flow/app/Main.hs b/packages/yamaarashi/yamaarashi-flow/app/Main.hs
+index 0cabd58..b4b956b 100644
+--- a/packages/yamaarashi/yamaarashi-flow/app/Main.hs
++++ b/packages/yamaarashi/yamaarashi-flow/app/Main.hs
+@@ -12,12 +12,14 @@ import qualified Data.ByteString.Lazy as BSL
+ import Data.Int (Int64)
+ import Data.List (isPrefixOf, isSuffixOf, sortBy)
+ import qualified Data.Map.Strict as Map
++import Data.Maybe (fromMaybe)
+ import Data.Ord (comparing)
+ import Data.Text (Text)
+ import qualified Data.Text as T
+ import qualified Data.Text.Encoding as TE
+ import qualified Data.Text.Encoding.Error as TEE
+ import qualified Data.Text.IO as TIO
++import Text.Read (readMaybe)
+ import System.Directory
+   ( copyFile
+   , createDirectoryIfMissing
+@@ -29,6 +31,7 @@ import System.Directory
+   , removeDirectoryRecursive
+   , removeFile
+   )
++import GHC.Clock (getMonotonicTimeNSec)
+ import GHC.IO.Encoding (setLocaleEncoding, utf8)
+ import System.Environment (getArgs, getEnvironment, lookupEnv)
+ import System.Exit (exitFailure, exitSuccess)
+@@ -44,6 +47,7 @@ import Utai
+   , ProviderProfile (..)
+   , RateLimitMeta (..)
+   , Role (..)
++  , Usage (..)
+   , callOpenAIWithFallbackMeta
+   , defaultModelOptions
+   , omnirouteProfile
+@@ -58,13 +62,24 @@ import Yamaarashi.Sandbox.Bwrap
+   , runInBwrapCage
+   )
+ import Yamaarashi.Flow.Ledger
+-  ( initTaskLedger
++  ( ExecutionOrigin (..)
++  , ExecutorTelemetryRow (..)
++  , StaticBypassDecision (..)
++  , TelemetryOutcome (..)
++  , aggregateTelemetry
++  , decideStaticBypass
++  , formatCommitTrailers
++  , initTaskLedger
+   , logTaskEvent
+   , projectKanban
+   , readAllTaskEvents
+   , readAllTaskIds
++  , readExecutorTelemetry
+   , readTaskEventsWithTime
++  , recordExecutorTelemetry
+   , renderKanbanAscii
++  , renderTelemetryJson
++  , renderTelemetryText
+   , vacuumTaskLedger
+   )
+ import Yamaarashi.Flow.PacketCodec
+@@ -137,26 +152,43 @@ buildWorkerEnv allowMetered = do
+         ]
+   pure $ firewalled ++ filter (\(k, _) -> k `notElem` map fst firewalled) scrubbed
+ 
++data RunOptions = RunOptions
++  { roAllowMetered        :: !Bool
++  , roAllowStaticOverride :: !Bool
++  , roStrictExecutor      :: !Bool
++  } deriving (Show, Eq)
++
++parseRunArgs :: [String] -> Either String (RunOptions, FilePath)
++parseRunArgs = go (RunOptions False False False) Nothing
++  where
++    go opts (Just p) [] = Right (opts, p)
++    go _    Nothing  [] = Left "Missing packet path"
++    go opts mp ("--allow-metered" : rest)         = go opts { roAllowMetered = True } mp rest
++    go opts mp ("--allow-static-override" : rest) = go opts { roAllowStaticOverride = True } mp rest
++    go opts mp ("--strict-executor" : rest)       = go opts { roStrictExecutor = True } mp rest
++    go opts Nothing (p : rest) | not ("-" `isPrefixOf` p) = go opts (Just p) rest
++    go _    _       (x : _) = Left ("Unexpected argument: " ++ x)
++
+ main :: IO ()
+ main = do
+   setLocaleEncoding utf8
+   args <- getArgs
+   case args of
+-    ["run", "--allow-metered", packetPath] -> runTaskPacket True packetPath
+-    ["run", packetPath]                   -> runTaskPacket False packetPath
++    ("run" : runArgs) -> case parseRunArgs runArgs of
++      Right (opts, packetPath) -> runTaskPacketWithOpts opts packetPath
++      Left err -> putStrLn ("Error: " ++ err) >> exitFailure
+     ["campaign", "unfold", matrixPath]    -> handleCampaignUnfold matrixPath
+     ["campaign", "run", "--allow-metered", matrixPath] -> handleCampaignRun True matrixPath
+     ["campaign", "run", matrixPath]       -> handleCampaignRun False matrixPath
+     ("snapshot" : snapArgs)               -> handleSnapshot snapArgs
+     ("autoheal" : autoArgs)               -> handleAutoHeal autoArgs
+-    ["telemetry", tId]                    -> showTelemetry (Just (T.pack tId))
+-    ["telemetry"]                         -> showTelemetry Nothing
++    ("telemetry" : telArgs)               -> handleTelemetryCli telArgs
+     ["kanban", dbPath]                    -> showKanbanBoard dbPath
+     ["kanban"]                            -> showKanbanBoard ".yamaarashi/events.sqlite3"
+     ["--help"]                            -> printHelp >> exitSuccess
+     ["-h"]                                -> printHelp >> exitSuccess
+     _                                     -> do
+-      putStrLn "Usage: yamaarashi-exec (run [--allow-metered] <path/to/packet.(yaml|dhall)> | campaign (unfold|run [--allow-metered]) <path/to/matrix.dhall> | snapshot <id> [...] | autoheal [<args>] | telemetry [<id>] | kanban [<db-path>])"
++      putStrLn "Usage: yamaarashi-exec (run [--allow-metered] [--allow-static-override] [--strict-executor] <path/to/packet.(yaml|dhall)> | campaign (unfold|run [--allow-metered]) <path/to/matrix.dhall> | snapshot <id> [...] | autoheal [<args>] | telemetry [--since <dur>] [--arc <id>] [--repo <name>] [--db <path>] [--json] | kanban [<db-path>])"
+       exitFailure
+ 
+ -- | Display pure ASCII Kanban projection from the SQLite event ledger.
+@@ -575,6 +607,36 @@ handleSnapshot args = case parseSnapshotOptions args of
+         putStrLn "============================================================"
+ 
+ -- | Display execution telemetry and timing breakdown from the task ledger.
++handleTelemetryCli :: [String] -> IO ()
++handleTelemetryCli args = case parseTelOpts args (Nothing, Nothing, Nothing, Nothing, False, Nothing) of
++  Left err -> putStrLn ("Error: " ++ err) >> exitFailure
++  Right (mDb, mSince, mArc, mRepo, asJson, mLegacyId) ->
++    case (mLegacyId, mDb, mSince, mArc, mRepo, asJson) of
++      (Just tId, Nothing, Nothing, Nothing, Nothing, False) -> showTelemetry (Just (T.pack tId))
++      _ -> do
++        dbPath <- case mDb of
++          Just p  -> pure p
++          Nothing -> do
++            eRoot <- try @SomeException (readProcess_ (proc "git" ["rev-parse", "--show-toplevel"]))
++            case eRoot of
++              Right (rootOut, _) -> pure (T.unpack (T.strip (TE.decodeUtf8 (BSC.toStrict rootOut))) </> ".yamaarashi" </> "events.sqlite3")
++              Left _ -> pure ".yamaarashi/events.sqlite3"
++        createDirectoryIfMissing True (takeDirectory dbPath)
++        rows <- readExecutorTelemetry dbPath mSince mArc mRepo
++        let summary = aggregateTelemetry rows
++        if asJson
++          then TIO.putStrLn (renderTelemetryJson summary)
++          else TIO.putStr (renderTelemetryText summary)
++  where
++    parseTelOpts [] acc = Right acc
++    parseTelOpts ("--db" : p : rest) (_, s, a, r, j, l)    = parseTelOpts rest (Just p, s, a, r, j, l)
++    parseTelOpts ("--since" : s : rest) (d, _, a, r, j, l) = parseTelOpts rest (d, Just (T.pack s), a, r, j, l)
++    parseTelOpts ("--arc" : a : rest) (d, s, _, r, j, l)   = parseTelOpts rest (d, s, Just (T.pack a), r, j, l)
++    parseTelOpts ("--repo" : r : rest) (d, s, a, _, j, l)  = parseTelOpts rest (d, s, a, Just (T.pack r), j, l)
++    parseTelOpts ("--json" : rest) (d, s, a, r, _, l)      = parseTelOpts rest (d, s, a, r, True, l)
++    parseTelOpts (x : rest) (d, s, a, r, j, Nothing) | not ("-" `isPrefixOf` x) = parseTelOpts rest (d, s, a, r, j, Just x)
++    parseTelOpts (x : _) _ = Left ("Unknown telemetry option: " ++ x)
++
+ showTelemetry :: Maybe Text -> IO ()
+ showTelemetry mTargetId = do
+   (rootOut, _) <- readProcess_ (proc "git" ["rev-parse", "--show-toplevel"])
+@@ -701,12 +763,47 @@ mountSeedFiles wtDir packet = do
+             copyFile (plansSeedsDir </> f) (destDir </> f)
+             putStrLn $ "  -> Auto-mounted seed: " ++ f
+ 
++-- | Per-attempt execution metadata for telemetry and commit trailers.
++data StepMeta = StepMeta
++  { smActualExec     :: !Text
++  , smProviderModel  :: !(Maybe Text)
++  , smOrigin         :: !ExecutionOrigin
++  , smFallbackReason :: !(Maybe Text)
++  , smTokensIn       :: !(Maybe Int64)
++  , smTokensOut      :: !(Maybe Int64)
++  }
++
++mkSimpleMeta :: Text -> ExecutionOrigin -> Maybe Text -> StepMeta
++mkSimpleMeta exec origin mReason = StepMeta exec Nothing origin mReason Nothing Nothing
++
++deriveArcId :: Text -> Text
++deriveArcId tId =
++  case T.splitOn "-" tId of
++    ("TP" : p : w : _) -> p <> "-" <> w
++    _                  -> tId
++
++countDiffLines :: FilePath -> IO Int
++countDiffLines wtDir = do
++  res <- try @SomeException (readProcess (setWorkingDir wtDir (proc "git" ["diff", "--numstat", "HEAD"])))
++  case res of
++    Right (ExitSuccess, out, _) ->
++      let ls = filter (not . T.null) (T.lines (TE.decodeUtf8With TEE.lenientDecode (BSC.toStrict out)))
++          parseCols line = case T.words line of
++            (a:d:_) -> fromMaybe 0 (readMaybe (T.unpack a)) + fromMaybe 0 (readMaybe (T.unpack d))
++            _       -> 0
++      in pure (sum (map parseCols ls))
++    _ -> pure 0
++
+ -- | Execute a task packet through an isolated worktree with SQLite event tracking.
+ runTaskPacket :: Bool -> FilePath -> IO ()
+-runTaskPacket cliAllowMetered path = do
++runTaskPacket cliAllowMetered path =
++  runTaskPacketWithOpts (RunOptions cliAllowMetered False False) path
++
++runTaskPacketWithOpts :: RunOptions -> FilePath -> IO ()
++runTaskPacketWithOpts opts path = do
+   putStrLn $ "=== [yamaarashi-exec] Loading task packet: " ++ path ++ " ==="
+   (rawPacket, _) <- decodePacketResilient path
+-  let effectiveAllowMetered = cliAllowMetered || packetAllowMetered rawPacket
++  let effectiveAllowMetered = roAllowMetered opts || packetAllowMetered rawPacket
+       packet = rawPacket { packetAllowMetered = effectiveAllowMetered }
+       tId = T.unpack (packetId packet)
+ 
+@@ -832,12 +929,40 @@ runTaskPacket cliAllowMetered path = do
+ 
+   bracket provision teardown $ \wtDir -> do
+     let maxAttempts = maybe 3 id (packetMaxRepairAttempts packet)
++        recordRow attempt meta outcome mReason tStart diffLines = do
++          tEnd <- getMonotonicTimeNSec
++          let wallMs = fromIntegral ((tEnd - tStart) `div` 1000000)
++              row = ExecutorTelemetryRow
++                { etPacketId          = packetId packet
++                , etArcId             = deriveArcId (packetId packet)
++                , etRepoDir           = T.pack repoRoot
++                , etAttempt           = attempt
++                , etRequestedExecutor = packetRequestedExecutor packet
++                , etActualExecutor    = smActualExec meta
++                , etProviderModel     = smProviderModel meta
++                , etExecutionOrigin   = smOrigin meta
++                , etOutcome           = outcome
++                , etFallbackReason    = mReason
++                , etDiffLinesAuthored = diffLines
++                , etRepairCycles      = max 0 (attempt - 1)
++                , etWallMs            = wallMs
++                , etTokensIn          = smTokensIn meta
++                , etTokensOut         = smTokensOut meta
++                }
++          recordExecutorTelemetry dbPath row
+         loop attempt mRepairPrompt = do
+           putStrLn $ "=== [yamaarashi-exec] Execution Cycle " ++ show attempt ++ " of " ++ show maxAttempts ++ " ==="
+           logEvent dbPath (packetId packet) "STEP_STARTED" ("Attempt " <> T.pack (show attempt) <> " started")
+-          mExecRes <- executeTaskStep wtDir packet dbPath mRepairPrompt attempt
++          tStart <- getMonotonicTimeNSec
++          mExecRes <- executeTaskStep opts wtDir packet dbPath mRepairPrompt attempt
+           case mExecRes of
+-            Left stepErr -> do
++            Left (stepErr, meta) -> do
++              diffLines <- countDiffLines wtDir
++              let errOutcome =
++                    if "Rate Limit" `T.isInfixOf` stepErr || "429" `T.isInfixOf` stepErr
++                      then OutcomeRateLimited
++                      else OutcomeExecError
++              recordRow attempt meta errOutcome (smFallbackReason meta) tStart diffLines
+               putStrLn $ "=== [yamaarashi-exec] Task step failed on attempt " ++ show attempt ++ ": " ++ T.unpack stepErr
+               logEvent dbPath (packetId packet) "STEP_FAILED" stepErr
+               if attempt < maxAttempts
+@@ -850,16 +975,20 @@ runTaskPacket cliAllowMetered path = do
+                     then loop (attempt + 1) Nothing
+                     else loop (attempt + 1) (Just (buildRepairPrompt packet stepErr (attempt + 1) maxAttempts))
+                 else throwIO (userError $ "Task execution failed after " ++ show maxAttempts ++ " attempts: " ++ T.unpack stepErr)
+-            Right actualExec -> do
++            Right meta -> do
++              let actualExec = smActualExec meta
+               logEvent dbPath (packetId packet) "STEP_EXECUTED" ("Modifications applied successfully via " <> actualExec <> " (attempt " <> T.pack (show attempt) <> ")")
+               putStrLn "=== [yamaarashi-exec] Running verification gate ==="
+               logEvent dbPath (packetId packet) "VERIFICATION_STARTED" ("Verification for attempt " <> T.pack (show attempt))
+               vRes <- runVerificationGate wtDir packet
++              diffLines <- countDiffLines wtDir
+               case vRes of
+                 Right () -> do
++                  recordRow attempt meta OutcomePass (smFallbackReason meta) tStart diffLines
+                   logEvent dbPath (packetId packet) "VERIFICATION_PASSED" ("All build and audit checks passed on attempt " <> T.pack (show attempt))
+-                  pure actualExec
++                  pure meta
+                 Left verifyErr -> do
++                  recordRow attempt meta OutcomeGateFail (smFallbackReason meta) tStart diffLines
+                   putStrLn $ "=== [yamaarashi-exec] Verification gate failed on attempt " ++ show attempt ++ " ==="
+                   putStrLn (T.unpack verifyErr)
+                   logEvent dbPath (packetId packet) "VERIFICATION_FAILED" verifyErr
+@@ -873,9 +1002,11 @@ runTaskPacket cliAllowMetered path = do
+                           vRes2 <- runVerificationGate wtDir packet
+                           case vRes2 of
+                             Right () -> do
++                              diffLines2 <- countDiffLines wtDir
++                              recordRow attempt meta OutcomePass (smFallbackReason meta) tStart diffLines2
+                               putStrLn "=== [yamaarashi-exec] Auto-healed verification gate PASSED! ==="
+                               logEvent dbPath (packetId packet) "AUTOHEAL_PASSED" ("Verification succeeded after auto-heal on attempt " <> T.pack (show attempt))
+-                              pure actualExec
++                              pure meta
+                             Left verifyErr2 -> do
+                               if actualExec `elem` ["script", "yaegi", "go", "inline"]
+                                 then do
+@@ -896,7 +1027,7 @@ runTaskPacket cliAllowMetered path = do
+                               loop (attempt + 1) (Just nextPrompt)
+                     else throwIO (userError $ "Task failed verification after " ++ show maxAttempts ++ " attempts:\n" ++ T.unpack verifyErr)
+ 
+-    actualExec <- loop 1 Nothing
++    stepMeta <- loop 1 Nothing
+ 
+     -- Step 2.5: Strip ephemeral paths before commit
+     forM_ (packetEphemeralPaths packet) $ \ePath -> do
+@@ -921,7 +1052,7 @@ runTaskPacket cliAllowMetered path = do
+ 
+     -- Step 3: Git Commit
+     putStrLn "=== [yamaarashi-exec] Creating git commit with attribution trailers ==="
+-    commitHash <- createGitCommit wtDir packet actualExec
++    commitHash <- createGitCommit wtDir packet stepMeta
+     logEvent dbPath (packetId packet) "COMMIT_CREATED" commitHash
+ 
+     -- Step 4: Fast-forward merge or preserve topic branch
+@@ -971,58 +1102,77 @@ logEvent = logTaskEvent
+ 
+ 
+ -- | Execute task actions inside the isolated worktree directory.
+--- Returns Right executorName on success ("agy", "hermes", "script", or "inline"),
+--- or Left errorMessage on failure.
+-executeTaskStep :: FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either Text Text)
+-executeTaskStep wtDir packet dbPath mRepairPrompt attempt = do
++-- Returns Right StepMeta on success, or Left (errorMessage, StepMeta) on failure.
++executeTaskStep :: RunOptions -> FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either (Text, StepMeta) StepMeta)
++executeTaskStep opts wtDir packet dbPath mRepairPrompt attempt = do
+   let tId = packetId packet
++      wrapSimple exec origin mReason action = do
++        res <- action
++        pure $ case res of
++          Left err   -> Left (err, mkSimpleMeta exec origin mReason)
++          Right name -> Right (StepMeta name (packetModel packet) origin mReason Nothing Nothing)
+   case tId of
+     "fix-kogaki-wire-lexer-nonempty" -> do
+       putStrLn "  -> Applying Kogaki.Wire.Json.Lexer safe non-empty refactoring..."
+       let targetFile = wtDir </> "packages/kogaki/kogaki-wire/src/Kogaki/Wire/Json/Lexer.hs"
+       TIO.writeFile targetFile fixedLexerContent
+-      pure (Right "inline")
++      pure (Right (mkSimpleMeta "inline" StaticPatchScript (Just "inline_builtin")))
+     _ -> do
+       let customShScript = wtDir </> "scripts/tasks" </> T.unpack tId ++ ".sh"
+           customGoScript = wtDir </> "scripts/tasks" </> T.unpack tId ++ ".go"
+       shExists <- doesFileExist customShScript
+       goExists <- doesFileExist customGoScript
+       let execMode = packetExecutor packet
++          reqExec  = packetRequestedExecutor packet
++          runStatic reason =
++            if goExists
++              then wrapSimple "yaegi" StaticPatchScript (Just reason) (runYaegiStep (packetAllowMetered packet) wtDir customGoScript)
++              else wrapSimple "script" StaticPatchScript (Just reason) (runScriptStep (packetAllowMetered packet) wtDir customShScript)
+       case execMode of
+         "script" ->
+           if shExists
+-            then runScriptStep (packetAllowMetered packet) wtDir customShScript
++            then wrapSimple "script" StaticPatchScript (Just "explicit_script_executor") (runScriptStep (packetAllowMetered packet) wtDir customShScript)
+             else if goExists
+-              then runYaegiStep (packetAllowMetered packet) wtDir customGoScript
+-              else pure (Left $ "Explicit script executor requested, but script missing: " <> T.pack customShScript)
++              then wrapSimple "yaegi" StaticPatchScript (Just "explicit_script_executor") (runYaegiStep (packetAllowMetered packet) wtDir customGoScript)
++              else pure (Left ("Explicit script executor requested, but script missing: " <> T.pack customShScript, mkSimpleMeta "script" StaticPatchScript Nothing))
+         "yaegi" ->
+           if goExists
+-            then runYaegiStep (packetAllowMetered packet) wtDir customGoScript
++            then wrapSimple "yaegi" StaticPatchScript (Just "explicit_yaegi_executor") (runYaegiStep (packetAllowMetered packet) wtDir customGoScript)
+             else if shExists
+-              then runScriptStep (packetAllowMetered packet) wtDir customShScript
+-              else pure (Left $ "Explicit yaegi executor requested, but script missing: " <> T.pack customGoScript)
++              then wrapSimple "script" StaticPatchScript (Just "explicit_yaegi_executor") (runScriptStep (packetAllowMetered packet) wtDir customShScript)
++              else pure (Left ("Explicit yaegi executor requested, but script missing: " <> T.pack customGoScript, mkSimpleMeta "yaegi" StaticPatchScript Nothing))
+         "go" ->
+           if goExists
+-            then runYaegiStep (packetAllowMetered packet) wtDir customGoScript
++            then wrapSimple "yaegi" StaticPatchScript (Just "explicit_go_executor") (runYaegiStep (packetAllowMetered packet) wtDir customGoScript)
+             else if shExists
+-              then runScriptStep (packetAllowMetered packet) wtDir customShScript
+-              else pure (Left $ "Explicit go executor requested, but script missing: " <> T.pack customGoScript)
++              then wrapSimple "script" StaticPatchScript (Just "explicit_go_executor") (runScriptStep (packetAllowMetered packet) wtDir customShScript)
++              else pure (Left ("Explicit go executor requested, but script missing: " <> T.pack customGoScript, mkSimpleMeta "yaegi" StaticPatchScript Nothing))
+         "sarutahiko" ->
+-          runSarutahikoStep wtDir packet dbPath mRepairPrompt attempt
++          case decideStaticBypass reqExec (shExists || goExists) (roAllowStaticOverride opts) (roStrictExecutor opts) of
++            RejectStaticBypass err ->
++              pure (Left (err, mkSimpleMeta "sarutahiko" StaticPatchScript (Just "strict_executor_rejected")))
++            RunStaticScript reason -> runStatic reason
++            RunLiveAgent -> wrapSimple "sarutahiko" LiveTier2Agent Nothing (runSarutahikoStep wtDir packet dbPath mRepairPrompt attempt)
+         "utai" ->
+-          runUtaiStep wtDir packet dbPath mRepairPrompt attempt
++          case decideStaticBypass reqExec (shExists || goExists) (roAllowStaticOverride opts) (roStrictExecutor opts) of
++            RejectStaticBypass err ->
++              pure (Left (err, mkSimpleMeta "utai" StaticPatchScript (Just "strict_executor_rejected")))
++            RunStaticScript reason -> runStatic reason
++            RunLiveAgent -> runUtaiStep wtDir packet dbPath mRepairPrompt attempt
+         "hermes" ->
+-          runHermesStep wtDir packet dbPath mRepairPrompt attempt
++          case decideStaticBypass reqExec (shExists || goExists) (roAllowStaticOverride opts) (roStrictExecutor opts) of
++            RejectStaticBypass err ->
++              pure (Left (err, mkSimpleMeta "hermes" StaticPatchScript (Just "strict_executor_rejected")))
++            RunStaticScript reason -> runStatic reason
++            RunLiveAgent -> wrapSimple "hermes" LiveTier2Agent Nothing (runHermesStep wtDir packet dbPath mRepairPrompt attempt)
+         "agy" ->
+-          pure (Left "Executor 'agy' is prohibited (consumer OAuth ToS boundary); use 'utai' with OmniRoute or explicit GEMINI_API_KEY.")
++          pure (Left ("Executor 'agy' is prohibited (consumer OAuth ToS boundary); use 'utai' with OmniRoute or explicit GEMINI_API_KEY.", mkSimpleMeta "agy" LiveTier2Agent Nothing))
+         "auto" ->
+-          if goExists
+-            then runYaegiStep (packetAllowMetered packet) wtDir customGoScript
+-            else if shExists
+-              then runScriptStep (packetAllowMetered packet) wtDir customShScript
+-              else runUtaiStep wtDir packet dbPath mRepairPrompt attempt
++          if goExists || shExists
++            then runStatic "script_short_circuit"
++            else runUtaiStep wtDir packet dbPath mRepairPrompt attempt
+         other ->
+-          pure (Left $ "Unknown executor: " <> other <> " (expected 'sarutahiko', 'utai', 'hermes', 'script', 'yaegi', 'go', or 'auto')")
++          pure (Left ("Unknown executor: " <> other <> " (expected 'sarutahiko', 'utai', 'hermes', 'script', 'yaegi', 'go', or 'auto')", mkSimpleMeta other LiveTier2Agent Nothing))
+ 
+ -- | Delegate task execution directly to in-tree Sarutahiko autonomous agent core.
+ runSarutahikoStep :: FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either Text Text)
+@@ -1262,7 +1412,7 @@ buildUtaiContext wtDir packet = do
+                 else pure [p]  -- include all files; read happens at embed time
+ 
+ -- | Delegate task execution directly to Utai native LLM client.
+-runUtaiStep :: FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either Text Text)
++runUtaiStep :: FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either (Text, StepMeta) StepMeta)
+ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
+   let tId = packetId packet
+       basePrompt = case mRepairPrompt of
+@@ -1317,17 +1467,23 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
+           Right resp -> pure (Right resp)
+ 
+   mRes <- timeout (budgetSec * 1000000) (queryWithBackoff (1 :: Int) (3 :: Int))
++  let baseMeta = StepMeta "utai" (Just targetModel) LiveTier2Agent Nothing Nothing Nothing
+   case mRes of
+     Nothing -> do
+       let errMsg = "Utai invocation exceeded the packet run_budget of " <> T.pack (show budgetSec) <> "s"
+       logEvent dbPath tId "UTAI_TIMEOUT" errMsg
+-      pure (Left errMsg)
++      pure (Left (errMsg, baseMeta))
+     Just (Left err) -> do
+       let errMsg = "Utai invocation failed: " <> err
+       logEvent dbPath tId "UTAI_FAILED" errMsg
+-      pure (Left errMsg)
++      pure (Left (errMsg, baseMeta))
+     Just (Right resp) -> do
+-      let logDir = takeDirectory dbPath </> "logs"
++      let usage = respUsage resp
++          respMeta = baseMeta
++            { smTokensIn  = Just (fromIntegral (usageInputTokens usage))
++            , smTokensOut = Just (fromIntegral (usageOutputTokens usage))
++            }
++          logDir = takeDirectory dbPath </> "logs"
+           attemptSuffix = if attempt > 1 then "-attempt" ++ show attempt else ""
+           workerLogFile = logDir </> (T.unpack tId ++ "-utai" ++ attemptSuffix ++ ".log")
+       createDirectoryIfMissing True logDir
+@@ -1338,7 +1494,7 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
+           let errMsg = "Utai response contained no ```diff/```patch blocks to apply (see " <> T.pack workerLogFile <> ")"
+           logEvent dbPath tId "UTAI_NO_DIFF" errMsg
+           putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
+-          pure (Left errMsg)
++          pure (Left (errMsg, respMeta))
+         _ -> do
+           let sections = concatMap (splitSections . sanityDiff) diffBlocks
+           normalized <- mapM (normalizeSectionPaths wtDir) sections
+@@ -1352,12 +1508,12 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
+             [] -> do
+               logEvent dbPath tId "UTAI_SUCCEEDED" ("Utai returned " <> T.pack (show (T.length (respContent resp))) <> " chars; applied " <> T.pack (show (length normalized)) <> " diff section(s)")
+               putStrLn $ "=== [yamaarashi-exec] Utai native invocation applied " ++ show (length normalized) ++ " diff section(s) ==="
+-              pure (Right "utai")
++              pure (Right respMeta)
+             _ -> do
+               let errMsg = "Utai diff failed to apply (" <> T.pack (show (length failures)) <> "/" <> T.pack (show (length normalized)) <> " sections failed):\n" <> T.intercalate "\n" [ "- " <> n <> ": " <> e | (n, e) <- failures ] <> "\nWorktree rolled back to pre-attempt state; re-emit the complete corrected diff."
+               logEvent dbPath tId "UTAI_APPLY_FAILED" errMsg
+               putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
+-              pure (Left errMsg)
++              pure (Left (errMsg, respMeta))
+ 
+ -- | Split a sanitized diff block into per-file sections. A section starts
+ -- at a `--- ` (or `diff --git`) line and runs until the next section
+@@ -1875,8 +2031,8 @@ trimErrorOutput txt =
+        else txt
+ 
+ -- | Create git commit in worktree with standard attribution trailers.
+-createGitCommit :: FilePath -> TaskPacket -> Text -> IO Text
+-createGitCommit wtDir packet actualExecutor = do
++createGitCommit :: FilePath -> TaskPacket -> StepMeta -> IO Text
++createGitCommit wtDir packet meta = do
+   let promptFile = wtDir </> ".worker-task-prompt.md"
+   promptExists <- doesFileExist promptFile
+   when promptExists $ removeFile promptFile
+@@ -1893,32 +2049,20 @@ createGitCommit wtDir packet actualExecutor = do
+ 
+   runProcess_ (setWorkingDir wtDir (proc "git" ["add", "-A"]))
+ 
+-  let baseAttribution = case actualExecutor of
+-        "sarutahiko" ->
+-          let m = case packetModel packet of
+-                Just mdl -> "Sarutahiko Autonomous Agent (" <> mdl <> ")"
+-                Nothing  -> "Sarutahiko Autonomous Agent (sarutahiko-agent)"
+-          in "Assisted-by: " <> m <> "\nOrchestrated-by: Yamaarashi Flow Task Runner\n"
+-        "utai" ->
+-          let m = case packetModel packet of
+-                Just mdl -> "Utai Native (" <> mdl <> ")"
+-                Nothing  -> "Utai Native (mistral/codestral-latest)"
+-          in "Assisted-by: " <> m <> "\nOrchestrated-by: Yamaarashi Flow Task Runner\n"
+-        "hermes" ->
+-          let m = case packetModel packet of
+-                Just mdl -> "Hermes Agent (" <> mdl <> ")"
+-                Nothing  -> "Hermes Agent"
+-          in "Assisted-by: " <> m <> "\nOrchestrated-by: Antigravity (Google DeepMind / Gemini 3.8 Flash)\n"
+-        _ ->
+-          "Assisted-by: Antigravity (Google DeepMind / Gemini 3.8 Flash)\n"
++  mOrch <- lookupEnv "YAMAARASHI_ORCHESTRATOR_MODEL"
++  let baseAttribution = formatCommitTrailers
++        (smActualExec meta)
++        (smProviderModel meta)
++        (fmap T.pack mOrch)
++        (smOrigin meta)
+ 
+   let commitMsg = case packetId packet of
+         "fix-kogaki-wire-lexer-nonempty" ->
+           "fix(kogaki-wire): replace unsafe head, tail, and indexing in Json lexer\n\n\
+           \Substitute pattern-matching and BSC.uncons for all partial operations in\n\
+           \Kogaki.Wire.Json.Lexer to make non-emptiness explicit.\n\n\
+-          \Ref: " <> packetId packet <> " (" <> packetTitle packet <> ")\n\n\
+-          \Assisted-by: Antigravity (Google DeepMind / Gemini 3.8 Flash)\n"
++          \Ref: " <> packetId packet <> " (" <> packetTitle packet <> ")\n\n" <>
++          baseAttribution
+         _ ->
+           packetTitle packet <> "\n\n" <>
+           packetDescription packet <> "\n\n" <>
+diff --git a/packages/yamaarashi/yamaarashi-flow/src/Yamaarashi/Flow/Ledger.hs b/packages/yamaarashi/yamaarashi-flow/src/Yamaarashi/Flow/Ledger.hs
+index 1fb0c14..608dd3f 100644
+--- a/packages/yamaarashi/yamaarashi-flow/src/Yamaarashi/Flow/Ledger.hs
++++ b/packages/yamaarashi/yamaarashi-flow/src/Yamaarashi/Flow/Ledger.hs
+@@ -31,13 +31,41 @@ module Yamaarashi.Flow.Ledger
+   , KanbanBoard (..)
+   , projectKanban
+   , renderKanbanAscii
++
++    -- * Executor Telemetry & Anti-Bypass Guard
++  , ExecutionOrigin (..)
++  , originToText
++  , originFromText
++  , TelemetryOutcome (..)
++  , outcomeToText
++  , outcomeFromText
++  , ExecutorTelemetryRow (..)
++  , OriginBreakdown (..)
++  , TelemetryStats (..)
++  , ArcTelemetrySummary (..)
++  , TelemetrySummary (..)
++  , recordExecutorTelemetry
++  , readExecutorTelemetry
++  , aggregateTelemetry
++  , renderTelemetryText
++  , renderTelemetryJson
++  , StaticBypassDecision (..)
++  , decideStaticBypass
++  , formatCommitTrailers
+   ) where
+ 
+ import Control.Exception (bracket)
++import Data.Aeson (ToJSON (..), object, (.=))
++import qualified Data.Aeson as Aeson
++import qualified Data.ByteString.Lazy as BSL
+ import Data.Int (Int64)
++import Data.List (sortBy)
+ import qualified Data.Map.Strict as Map
++import Data.Maybe (mapMaybe)
++import Data.Ord (Down (..), comparing)
+ import Data.Text (Text)
+ import qualified Data.Text as T
++import qualified Data.Text.Encoding as TE
+ import qualified Database.SQLite3 as SQLite
+ 
+ -- | Columns of the agentic Kanban board.
+@@ -69,7 +97,7 @@ withTaskDatabase dbPath = bracket (SQLite.open (T.pack dbPath)) SQLite.close
+   where
+     _ = dbPath
+ 
+--- | Initialize the task_events schema in SQLite.
++-- | Initialize the task_events and executor_telemetry schemas in SQLite.
+ initTaskLedger :: FilePath -> IO ()
+ initTaskLedger dbPath = withTaskDatabase dbPath $ \db -> do
+   SQLite.exec db
+@@ -80,6 +108,26 @@ initTaskLedger dbPath = withTaskDatabase dbPath $ \db -> do
+     \  payload TEXT NOT NULL,\
+     \  created_at DATETIME DEFAULT CURRENT_TIMESTAMP\
+     \);"
++  SQLite.exec db
++    "CREATE TABLE IF NOT EXISTS executor_telemetry (\
++    \  id INTEGER PRIMARY KEY AUTOINCREMENT,\
++    \  packet_id TEXT NOT NULL,\
++    \  arc_id TEXT NOT NULL,\
++    \  repo_dir TEXT NOT NULL,\
++    \  attempt INTEGER NOT NULL,\
++    \  requested_executor TEXT NOT NULL,\
++    \  actual_executor TEXT NOT NULL,\
++    \  provider_model TEXT,\
++    \  execution_origin TEXT NOT NULL,\
++    \  outcome TEXT NOT NULL,\
++    \  fallback_reason TEXT,\
++    \  diff_lines_authored INTEGER NOT NULL DEFAULT 0,\
++    \  repair_cycles INTEGER NOT NULL DEFAULT 0,\
++    \  wall_ms INTEGER NOT NULL DEFAULT 0,\
++    \  tokens_in INTEGER,\
++    \  tokens_out INTEGER,\
++    \  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP\
++    \);"
+ 
+ -- | Append a task event into the SQLite store.
+ logTaskEvent :: FilePath -> Text -> Text -> Text -> IO ()
+@@ -246,3 +294,384 @@ renderKanbanAscii (KanbanBoard cardMap) =
+        , renderCol "DONE" ColDone
+        , renderCol "FAILED" ColFailed
+        ]
++
++-- | Execution origin classification for telemetry and git trailers.
++data ExecutionOrigin
++  = LiveTier2Agent
++  | StaticPatchScript
++  | Tier1Fallback
++  | Tier1TriageRepair
++  deriving stock (Eq, Ord, Show)
++
++originToText :: ExecutionOrigin -> Text
++originToText LiveTier2Agent    = "live_tier2_agent"
++originToText StaticPatchScript = "static_patch_script"
++originToText Tier1Fallback     = "tier1_fallback"
++originToText Tier1TriageRepair = "tier1_triage_repair"
++
++originFromText :: Text -> ExecutionOrigin
++originFromText "live_tier2_agent"    = LiveTier2Agent
++originFromText "static_patch_script" = StaticPatchScript
++originFromText "tier1_fallback"      = Tier1Fallback
++originFromText "tier1_triage_repair" = Tier1TriageRepair
++originFromText _                     = LiveTier2Agent
++
++-- | Helper for pattern-exhaustive origin serialization.
++originLabel :: ExecutionOrigin -> Text
++originLabel = originToText
++
++-- | Outcome of a single execution attempt.
++data TelemetryOutcome
++  = OutcomePass
++  | OutcomeGateFail
++  | OutcomeExecError
++  | OutcomeRateLimited
++  | OutcomeAborted
++  deriving stock (Eq, Ord, Show)
++
++outcomeToText :: TelemetryOutcome -> Text
++outcomeToText OutcomePass        = "pass"
++outcomeToText OutcomeGateFail    = "gate_fail"
++outcomeToText OutcomeExecError   = "exec_error"
++outcomeToText OutcomeRateLimited = "rate_limited"
++outcomeToText OutcomeAborted     = "aborted"
++
++outcomeFromText :: Text -> TelemetryOutcome
++outcomeFromText "pass"         = OutcomePass
++outcomeFromText "gate_fail"    = OutcomeGateFail
++outcomeFromText "exec_error"   = OutcomeExecError
++outcomeFromText "rate_limited" = OutcomeRateLimited
++outcomeFromText "aborted"      = OutcomeAborted
++outcomeFromText _              = OutcomeExecError
++
++-- | One row in the @executor_telemetry@ table.
++data ExecutorTelemetryRow = ExecutorTelemetryRow
++  { etPacketId          :: !Text
++  , etArcId             :: !Text
++  , etRepoDir           :: !Text
++  , etAttempt           :: !Int
++  , etRequestedExecutor :: !Text
++  , etActualExecutor    :: !Text
++  , etProviderModel     :: !(Maybe Text)
++  , etExecutionOrigin   :: !ExecutionOrigin
++  , etOutcome           :: !TelemetryOutcome
++  , etFallbackReason    :: !(Maybe Text)
++  , etDiffLinesAuthored :: !Int
++  , etRepairCycles      :: !Int
++  , etWallMs            :: !Int64
++  , etTokensIn          :: !(Maybe Int64)
++  , etTokensOut         :: !(Maybe Int64)
++  } deriving stock (Eq, Show)
++
++data OriginBreakdown = OriginBreakdown
++  { obLiveTier2Agent    :: !Int
++  , obStaticPatchScript :: !Int
++  , obTier1Fallback     :: !Int
++  , obTier1TriageRepair :: !Int
++  } deriving stock (Eq, Show)
++
++instance ToJSON OriginBreakdown where
++  toJSON ob = object
++    [ "live_tier2_agent"    .= obLiveTier2Agent ob
++    , "static_patch_script" .= obStaticPatchScript ob
++    , "tier1_fallback"      .= obTier1Fallback ob
++    , "tier1_triage_repair" .= obTier1TriageRepair ob
++    ]
++
++data TelemetryStats = TelemetryStats
++  { tsTotalAttempts     :: !Int
++  , tsPacketsCompleted  :: !Int
++  , tsOrigins           :: !OriginBreakdown
++  , tsLiveTier2RatePct  :: !Double
++  , tsStaticBypassPct   :: !Double
++  , tsDiffLinesAuthored :: !Int
++  , tsTotalWallMs       :: !Int64
++  , tsMedianWallMs      :: !Int64
++  , tsTokensIn          :: !Int64
++  , tsTokensOut         :: !Int64
++  , tsTopFallbackReasons :: ![(Text, Int)]
++  } deriving stock (Eq, Show)
++
++instance ToJSON TelemetryStats where
++  toJSON ts = object
++    [ "total_attempts"       .= tsTotalAttempts ts
++    , "packets_completed"    .= tsPacketsCompleted ts
++    , "origins"              .= tsOrigins ts
++    , "live_tier2_rate_pct"  .= tsLiveTier2RatePct ts
++    , "static_bypass_pct"    .= tsStaticBypassPct ts
++    , "diff_lines_authored"  .= tsDiffLinesAuthored ts
++    , "total_wall_ms"        .= tsTotalWallMs ts
++    , "median_wall_ms"       .= tsMedianWallMs ts
++    , "tokens_in"            .= tsTokensIn ts
++    , "tokens_out"           .= tsTokensOut ts
++    , "top_fallback_reasons" .= [ object ["reason" .= r, "count" .= c] | (r, c) <- tsTopFallbackReasons ts ]
++    ]
++
++data ArcTelemetrySummary = ArcTelemetrySummary
++  { atsArcId :: !Text
++  , atsStats :: !TelemetryStats
++  } deriving stock (Eq, Show)
++
++instance ToJSON ArcTelemetrySummary where
++  toJSON a = object
++    [ "arc_id" .= atsArcId a
++    , "stats"  .= atsStats a
++    ]
++
++data TelemetrySummary = TelemetrySummary
++  { tsumOverall :: !TelemetryStats
++  , tsumByArc   :: ![ArcTelemetrySummary]
++  } deriving stock (Eq, Show)
++
++instance ToJSON TelemetrySummary where
++  toJSON s = object
++    [ "overall" .= tsumOverall s
++    , "by_arc"  .= tsumByArc s
++    ]
++
++-- | Insert a single telemetry row into @executor_telemetry@.
++recordExecutorTelemetry :: FilePath -> ExecutorTelemetryRow -> IO ()
++recordExecutorTelemetry dbPath row = do
++  initTaskLedger dbPath
++  withTaskDatabase dbPath $ \db -> do
++    stmt <- SQLite.prepare db
++      "INSERT INTO executor_telemetry \
++      \(packet_id, arc_id, repo_dir, attempt, requested_executor, actual_executor, \
++      \provider_model, execution_origin, outcome, fallback_reason, \
++      \diff_lines_authored, repair_cycles, wall_ms, tokens_in, tokens_out) \
++      \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
++    SQLite.bind stmt
++      [ SQLite.SQLText (etPacketId row)
++      , SQLite.SQLText (etArcId row)
++      , SQLite.SQLText (etRepoDir row)
++      , SQLite.SQLInteger (fromIntegral (etAttempt row))
++      , SQLite.SQLText (etRequestedExecutor row)
++      , SQLite.SQLText (etActualExecutor row)
++      , maybe SQLite.SQLNull SQLite.SQLText (etProviderModel row)
++      , SQLite.SQLText (originLabel (etExecutionOrigin row))
++      , SQLite.SQLText (outcomeToText (etOutcome row))
++      , maybe SQLite.SQLNull SQLite.SQLText (etFallbackReason row)
++      , SQLite.SQLInteger (fromIntegral (etDiffLinesAuthored row))
++      , SQLite.SQLInteger (fromIntegral (etRepairCycles row))
++      , SQLite.SQLInteger (etWallMs row)
++      , maybe SQLite.SQLNull SQLite.SQLInteger (etTokensIn row)
++      , maybe SQLite.SQLNull SQLite.SQLInteger (etTokensOut row)
++      ]
++    _ <- SQLite.step stmt
++    SQLite.finalize stmt
++
++-- | Read telemetry rows with optional @since@ (\"24h\", \"7d\", \"30d\", or ISO timestamp), @arc@, and @repo@ filters.
++readExecutorTelemetry :: FilePath -> Maybe Text -> Maybe Text -> Maybe Text -> IO [ExecutorTelemetryRow]
++readExecutorTelemetry dbPath mSince mArc mRepo = do
++  initTaskLedger dbPath
++  withTaskDatabase dbPath $ \db -> do
++    let (sinceClause, sinceParam) = case mSince of
++          Nothing -> ("1=1", [])
++          Just s  -> case sinceSqlExpr s of
++            Just expr -> ("created_at >= " <> expr, [])
++            Nothing   -> ("created_at >= ?", [SQLite.SQLText s])
++        (arcClause, arcParam) = case mArc of
++          Nothing -> ("1=1", [])
++          Just a  -> ("arc_id = ?", [SQLite.SQLText a])
++        (repoClause, repoParam) = case mRepo of
++          Nothing -> ("1=1", [])
++          Just r  -> ("(repo_dir = ? OR repo_dir LIKE ?)", [SQLite.SQLText r, SQLite.SQLText ("%/" <> r)])
++        sql = "SELECT packet_id, arc_id, repo_dir, attempt, requested_executor, actual_executor, \
++              \provider_model, execution_origin, outcome, fallback_reason, \
++              \diff_lines_authored, repair_cycles, wall_ms, tokens_in, tokens_out \
++              \FROM executor_telemetry WHERE "
++              <> sinceClause <> " AND " <> arcClause <> " AND " <> repoClause <> " ORDER BY id ASC;"
++    stmt <- SQLite.prepare db sql
++    let params = sinceParam ++ arcParam ++ repoParam
++    unless (null params) $ SQLite.bind stmt params
++    rows <- collectRows stmt []
++    SQLite.finalize stmt
++    pure rows
++  where
++    unless True _  = pure ()
++    unless False a = a
++
++    sinceSqlExpr s = case T.strip s of
++      "24h" -> Just "datetime('now', '-24 hours')"
++      "7d"  -> Just "datetime('now', '-7 days')"
++      "30d" -> Just "datetime('now', '-30 days')"
++      _     -> Nothing
++
++    colText stmt idx = SQLite.column stmt idx >>= \case
++      SQLite.SQLText t -> pure t
++      _                -> pure ""
++
++    colMaybeText stmt idx = SQLite.column stmt idx >>= \case
++      SQLite.SQLText t -> pure (Just t)
++      _                -> pure Nothing
++
++    colInt stmt idx = SQLite.column stmt idx >>= \case
++      SQLite.SQLInteger n -> pure (fromIntegral n)
++      _                   -> pure 0
++
++    colInt64 stmt idx = SQLite.column stmt idx >>= \case
++      SQLite.SQLInteger n -> pure n
++      _                   -> pure 0
++
++    colMaybeInt64 stmt idx = SQLite.column stmt idx >>= \case
++      SQLite.SQLInteger n -> pure (Just n)
++      _                   -> pure Nothing
++
++    collectRows stmt acc = do
++      res <- SQLite.step stmt
++      case res of
++        SQLite.Done -> pure (reverse acc)
++        SQLite.Row -> do
++          r <- ExecutorTelemetryRow
++            <$> colText stmt 0
++            <*> colText stmt 1
++            <*> colText stmt 2
++            <*> colInt stmt 3
++            <*> colText stmt 4
++            <*> colText stmt 5
++            <*> colMaybeText stmt 6
++            <*> (originFromText <$> colText stmt 7)
++            <*> (outcomeFromText <$> colText stmt 8)
++            <*> colMaybeText stmt 9
++            <*> colInt stmt 10
++            <*> colInt stmt 11
++            <*> colInt64 stmt 12
++            <*> colMaybeInt64 stmt 13
++            <*> colMaybeInt64 stmt 14
++          collectRows stmt (r : acc)
++
++-- | Aggregate telemetry rows into overall and per-arc summaries.
++aggregateTelemetry :: [ExecutorTelemetryRow] -> TelemetrySummary
++aggregateTelemetry rows =
++  let overall = computeStats rows
++      grouped = Map.toAscList $ foldl (\m r -> Map.insertWith (++) (etArcId r) [r] m) Map.empty rows
++      byArc   = [ ArcTelemetrySummary arc (computeStats rs) | (arc, rs) <- grouped ]
++  in TelemetrySummary overall byArc
++  where
++    computeStats rs =
++      let totalAtt = length rs
++          completedSet = Map.fromList [ (etPacketId r, ()) | r <- rs, etOutcome r == OutcomePass ]
++          completedCnt = Map.size completedSet
++          cntOrigin o = length [ () | r <- rs, etExecutionOrigin r == o ]
++          liveCnt = cntOrigin LiveTier2Agent
++          statCnt = cntOrigin StaticPatchScript
++          t1FbCnt = cntOrigin Tier1Fallback
++          t1TrCnt = cntOrigin Tier1TriageRepair
++          pct n = if totalAtt == 0 then 0.0 else fromIntegral (n * 100) / fromIntegral totalAtt
++          diffSum = sum (map etDiffLinesAuthored rs)
++          walls   = sortBy compare (map etWallMs rs)
++          totalW  = sum walls
++          medW    = if null walls then 0 else walls !! (length walls `div` 2)
++          tokIn   = sum (mapMaybe etTokensIn rs)
++          tokOut  = sum (mapMaybe etTokensOut rs)
++          reasons = Map.toList $ foldl (\m r -> case etFallbackReason r of
++                                                Just fb -> Map.insertWith (+) fb 1 m
++                                                Nothing -> m) Map.empty rs
++          topReasons = sortBy (comparing (Down . snd) <> comparing fst) reasons
++      in TelemetryStats
++           { tsTotalAttempts      = totalAtt
++           , tsPacketsCompleted   = completedCnt
++           , tsOrigins            = OriginBreakdown liveCnt statCnt t1FbCnt t1TrCnt
++           , tsLiveTier2RatePct   = pct liveCnt
++           , tsStaticBypassPct    = pct statCnt
++           , tsDiffLinesAuthored  = diffSum
++           , tsTotalWallMs        = totalW
++           , tsMedianWallMs       = medW
++           , tsTokensIn           = tokIn
++           , tsTokensOut          = tokOut
++           , tsTopFallbackReasons = topReasons
++           }
++
++-- | Render telemetry summary in human-readable form.
++renderTelemetryText :: TelemetrySummary -> Text
++renderTelemetryText (TelemetrySummary overall byArc) =
++  T.unlines $
++    [ "=== Yamaarashi Executor Telemetry Report ==="
++    ] ++ renderStats "OVERALL" overall
++      ++ if null byArc
++           then ["(no matching telemetry rows recorded yet)"]
++           else concatMap (\a -> "" : renderStats ("ARC: " <> atsArcId a) (atsStats a)) byArc
++  where
++    renderStats hdr s =
++      let ob = tsOrigins s
++      in [ hdr
++         , "  Packets Completed : " <> T.pack (show (tsPacketsCompleted s)) <> " (attempts: " <> T.pack (show (tsTotalAttempts s)) <> ")"
++         , "  live_tier2_agent  : " <> T.pack (show (obLiveTier2Agent ob)) <> " (" <> T.pack (show (tsLiveTier2RatePct s)) <> "%)"
++         , "  static_patch_script: " <> T.pack (show (obStaticPatchScript ob)) <> " (" <> T.pack (show (tsStaticBypassPct s)) <> "%)"
++         , "  tier1_fallback    : " <> T.pack (show (obTier1Fallback ob))
++         , "  tier1_triage_repair: " <> T.pack (show (obTier1TriageRepair ob))
++         , "  Diff Lines Authored: " <> T.pack (show (tsDiffLinesAuthored s))
++         , "  Wall Time (ms)    : total=" <> T.pack (show (tsTotalWallMs s)) <> ", median=" <> T.pack (show (tsMedianWallMs s))
++         , "  Tokens            : in=" <> T.pack (show (tsTokensIn s)) <> ", out=" <> T.pack (show (tsTokensOut s))
++         ] ++ if null (tsTopFallbackReasons s)
++                then []
++                else "  Top Fallback Reasons:" : [ "    - " <> r <> ": " <> T.pack (show c) | (r, c) <- tsTopFallbackReasons s ]
++
++-- | Render telemetry summary as JSON.
++renderTelemetryJson :: TelemetrySummary -> Text
++renderTelemetryJson = TE.decodeUtf8 . BSL.toStrict . Aeson.encode
++
++-- | Anti-bypass decision for static script dispatch.
++data StaticBypassDecision
++  = RunLiveAgent
++  | RunStaticScript !Text
++    -- ^ Carry fallback_reason (@script_short_circuit@ or @operator_static_override@)
++  | RejectStaticBypass !Text
++    -- ^ Fail closed with @ERR_STATIC_BYPASS_REJECTED@
++  deriving stock (Eq, Show)
++
++-- | Decide whether a task attempt may use a static @scripts/tasks/<ID>.sh/.patch@
++-- or must dispatch to a live Tier-2 agent.
++decideStaticBypass
++  :: Text  -- ^ requested executor (@utai@, @hermes@, @sarutahiko@, @auto@, @script@, ...)
++  -> Bool  -- ^ static script or patch exists
++  -> Bool  -- ^ @--allow-static-override@ CLI flag
++  -> Bool  -- ^ @--strict-executor@ CLI flag
++  -> StaticBypassDecision
++decideStaticBypass reqExec hasStatic allowOverride strictExec =
++  let norm = T.toLower (T.strip reqExec)
++      isLiveExplicit = norm `elem` ["utai", "hermes", "sarutahiko"]
++  in if not hasStatic
++       then RunLiveAgent
++       else if isLiveExplicit
++              then if allowOverride
++                     then RunStaticScript "operator_static_override"
++                     else if strictExec
++                            then RejectStaticBypass "ERR_STATIC_BYPASS_REJECTED: explicit live executor requested with static script present"
++                            else RunLiveAgent
++              else if norm `elem` ["auto", "script", "yaegi", "go"]
++                     then RunStaticScript "script_short_circuit"
++                     else RunLiveAgent
++
++-- | Format dynamic git commit trailers without any hardcoded stale model strings.
++formatCommitTrailers
++  :: Text            -- ^ actual executor (@utai@, @script@, @sarutahiko@, etc.)
++  -> Maybe Text      -- ^ resolved worker/provider model
++  -> Maybe Text      -- ^ orchestrator label from @YAMAARASHI_ORCHESTRATOR_MODEL@
++  -> ExecutionOrigin -- ^ execution origin enum
++  -> Text
++formatCommitTrailers actualExec mModel mOrchEnv origin =
++  let orch = case mOrchEnv of
++               Just o | not (T.null (T.strip o)) -> T.strip o
++               _                                  -> "Antigravity (Tier-1 Orchestrator)"
++      workerLabel = case T.toLower (T.strip actualExec) of
++        "utai" -> case mModel of
++          Just m | not (T.null (T.strip m)) -> "Utai (" <> T.strip m <> ")"
++          _                                 -> "Utai (Tier-2 Agent)"
++        "sarutahiko" -> case mModel of
++          Just m | not (T.null (T.strip m)) -> "Sarutahiko (" <> T.strip m <> ")"
++          _                                 -> "Sarutahiko Agent"
++        "hermes" -> case mModel of
++          Just m | not (T.null (T.strip m)) -> "Hermes (" <> T.strip m <> ")"
++          _                                 -> "Hermes Agent"
++        "script" -> "Yamaarashi Static Script Runner"
++        "yaegi"  -> "Yamaarashi Yaegi Script Runner"
++        "inline" -> "Yamaarashi Inline Runner"
++        other    -> case mModel of
++          Just m | not (T.null (T.strip m)) -> other <> " (" <> T.strip m <> ")"
++          _                                 -> other
++  in T.unlines
++       [ "Assisted-by: " <> workerLabel
++       , "Orchestrated-by: " <> orch
++       , "Execution-Origin: " <> originLabel origin
++       ]
+diff --git a/packages/yamaarashi/yamaarashi-flow/src/Yamaarashi/Flow/PacketCodec.hs b/packages/yamaarashi/yamaarashi-flow/src/Yamaarashi/Flow/PacketCodec.hs
+index 54d72df..57342c0 100644
+--- a/packages/yamaarashi/yamaarashi-flow/src/Yamaarashi/Flow/PacketCodec.hs
++++ b/packages/yamaarashi/yamaarashi-flow/src/Yamaarashi/Flow/PacketCodec.hs
+@@ -52,6 +52,7 @@ data TaskPacket = TaskPacket
+   , packetDescription       :: !Text
+   , packetPackages          :: ![Text]
+   , packetExecutor          :: !Text
++  , packetRequestedExecutor :: !Text
+   , packetModel             :: !(Maybe Text)
+   , packetSkills            :: ![Text]
+   , packetMaxTurns          :: !(Maybe Int)
+@@ -112,6 +113,7 @@ decodePacketResilient path
+                 , packetDescription       = "Inbound prepared .gpatch sketch bundle"
+                 , packetPackages          = []
+                 , packetExecutor          = "auto"
++                , packetRequestedExecutor = "auto"
+                 , packetModel             = Nothing
+                 , packetSkills            = []
+                 , packetMaxTurns          = Just 4
+@@ -255,6 +257,7 @@ decodePacketResilient path
+                     , packetDescription       = pDesc
+                     , packetPackages          = pPkgs
+                     , packetExecutor          = pExec
++                    , packetRequestedExecutor = pExec
+                     , packetModel             = pModel
+                     , packetSkills            = pSkills
+                     , packetMaxTurns          = pMaxTurns
+@@ -338,6 +341,7 @@ parseBasicYaml fallbackId txt =
+     , packetDescription       = pDesc
+     , packetPackages          = pPackages
+     , packetExecutor          = pExec
++    , packetRequestedExecutor = pExec
+     , packetModel             = Nothing
+     , packetSkills            = []
+     , packetMaxTurns          = Just 8
+diff --git a/packages/yamaarashi/yamaarashi-flow/test/Spec.hs b/packages/yamaarashi/yamaarashi-flow/test/Spec.hs
+index 2bf045f..5f513bf 100644
+--- a/packages/yamaarashi/yamaarashi-flow/test/Spec.hs
++++ b/packages/yamaarashi/yamaarashi-flow/test/Spec.hs
+@@ -50,6 +50,9 @@ tests = testGroup "Yamaarashi Flow Scheduler"
+   , testProperty "Daemon worker cancellation preserves StateCanceled with zero triage digest" prop_control_cancel_preserves_canceled
+   , testProperty "Worker systemd scope wrapper resolves binary and scope arguments" prop_control_wrap_with_systemd
+   , testProperty "CLI daemon args parsing obeys options" prop_cli_parse_daemon_args
++  , testProperty "Executor telemetry migration is idempotent and aggregates origins + JSON" prop_telemetry_migration_and_roundtrip
++  , testProperty "Static bypass guard enforces strict-executor and allow-static-override" prop_static_bypass_guard
++  , testProperty "Commit trailer formatter emits dynamic trailers without hardcoded stale model" prop_commit_trailers_dynamic
+   ]
+ 
+ -- | 3-step pipeline: nodeA -> nodeB -> nodeC
+@@ -639,6 +642,71 @@ prop_control_wrap_with_systemd = property $ do
+   exe3 === "/path/to/yamaarashi-exec"
+   args3 === ["run", "packet.dhall"]
+ 
++prop_telemetry_migration_and_roundtrip :: Property
++prop_telemetry_migration_and_roundtrip = withTests 1 $ property $ do
++  tmpDir <- evalIO getTemporaryDirectory
++  (dbPath, h) <- evalIO $ openTempFile tmpDir "yama-telemetry-test.sqlite3"
++  evalIO $ hClose h
++  evalIO $ (`finally` removeFile dbPath) $ do
++    -- Idempotent migration check
++    initTaskLedger dbPath
++    initTaskLedger dbPath
++
++    let mkRow pid arc origin outcome mReason diffL wall = ExecutorTelemetryRow
++          { etPacketId          = pid
++          , etArcId             = arc
++          , etRepoDir           = "/tmp/repo"
++          , etAttempt           = 1
++          , etRequestedExecutor = "utai"
++          , etActualExecutor    = "utai"
++          , etProviderModel     = Just "auto/best-coding"
++          , etExecutionOrigin   = origin
++          , etOutcome           = outcome
++          , etFallbackReason    = mReason
++          , etDiffLinesAuthored = diffL
++          , etRepairCycles      = 0
++          , etWallMs            = wall
++          , etTokensIn          = Just 100
++          , etTokensOut         = Just 50
++          }
++    recordExecutorTelemetry dbPath (mkRow "PKT-1" "FRANK-Q03" LiveTier2Agent OutcomePass Nothing 42 1200)
++    recordExecutorTelemetry dbPath (mkRow "PKT-2" "FRANK-Q03" StaticPatchScript OutcomePass (Just "operator_static_override") 10 200)
++    recordExecutorTelemetry dbPath (mkRow "PKT-3" "YAMA-Q03" Tier1Fallback OutcomePass (Just "tier1_fallback") 25 800)
++    recordExecutorTelemetry dbPath (mkRow "PKT-4" "YAMA-Q03" Tier1TriageRepair OutcomeGateFail (Just "triage") 5 500)
++
++    rows <- readExecutorTelemetry dbPath Nothing Nothing Nothing
++    unless (length rows == 4) $
++      error ("Expected 4 telemetry rows, got " ++ show (length rows))
++
++    let summary = aggregateTelemetry rows
++        jsonTxt = renderTelemetryJson summary
++    unless (tsTotalAttempts (tsumOverall summary) == 4) $
++      error ("Expected total_attempts = 4, got " ++ show (tsTotalAttempts (tsumOverall summary)))
++    forM_ ["live_tier2_agent", "static_patch_script", "tier1_fallback", "tier1_triage_repair"] $ \k ->
++      unless (k `T.isInfixOf` jsonTxt) $
++        error ("Missing key in telemetry JSON: " ++ T.unpack k)
++
++prop_static_bypass_guard :: Property
++prop_static_bypass_guard = property $ do
++  decideStaticBypass "utai" True False False === RunLiveAgent
++  decideStaticBypass "utai" True True False === RunStaticScript "operator_static_override"
++  case decideStaticBypass "utai" True False True of
++    RejectStaticBypass msg -> assert ("ERR_STATIC_BYPASS_REJECTED" `T.isInfixOf` msg)
++    other                  -> annotateShow other >> failure
++  decideStaticBypass "auto" True False False === RunStaticScript "script_short_circuit"
++
++prop_commit_trailers_dynamic :: Property
++prop_commit_trailers_dynamic = property $ do
++  let t1 = formatCommitTrailers "utai" (Just "auto/best-coding") (Just "Claude Opus") LiveTier2Agent
++      t2 = formatCommitTrailers "script" Nothing Nothing StaticPatchScript
++  assert ("Assisted-by: Utai (auto/best-coding)" `T.isInfixOf` t1)
++  assert ("Orchestrated-by: Claude Opus" `T.isInfixOf` t1)
++  assert ("Execution-Origin: live_tier2_agent" `T.isInfixOf` t1)
++  assert ("Execution-Origin: static_patch_script" `T.isInfixOf` t2)
++  assert (not (("Gemini " <> "3.8 Flash") `T.isInfixOf` t1))
++  assert (not (("Gemini " <> "3.8 Flash") `T.isInfixOf` t2))
++
++
+ 
+ 
+ 
+diff --git a/packages/yamaarashi/yamaarashi/src/Yamaarashi/Patch/Reaper.hs b/packages/yamaarashi/yamaarashi/src/Yamaarashi/Patch/Reaper.hs
+index 50e8563..3dce6ee 100644
+--- a/packages/yamaarashi/yamaarashi/src/Yamaarashi/Patch/Reaper.hs
++++ b/packages/yamaarashi/yamaarashi/src/Yamaarashi/Patch/Reaper.hs
+@@ -155,7 +155,7 @@ emitReapedFastImportStream :: ByteString -> Sealed2 GPatch -> ByteString
+ emitReapedFastImportStream branchRef (Sealed2 gp) =
+   let pIdBytes = unPatchId (gpPatchId gp)
+       gpatchRef = gpatchRefPrefix <> pIdBytes
+-      commitMsg = "Reaped parallel wave: " <> pIdBytes <> "\n\nAssisted-by: Antigravity (Google DeepMind / Gemini 3.8 Flash)\nOrchestrated-by: Yamaarashi Flow Task Runner\n"
++      commitMsg = "Reaped parallel wave: " <> pIdBytes <> "\n\nAssisted-by: Yamaarashi Patch Reaper\nOrchestrated-by: Yamaarashi Flow Task Runner\n"
+       metaPayload = "{\"patch_id\": \"" <> pIdBytes <> "\", \"reaped\": true, \"cohomology_H1\": 0}"
+       commits =
+         [ (branchRef, commitMsg, [("REAPED_GPATCH.txt", pIdBytes)])
