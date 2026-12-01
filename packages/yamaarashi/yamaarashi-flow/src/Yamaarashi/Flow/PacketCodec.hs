@@ -52,6 +52,7 @@ data TaskPacket = TaskPacket
   , packetDescription       :: !Text
   , packetPackages          :: ![Text]
   , packetExecutor          :: !Text
+  , packetRequestedExecutor :: !Text
   , packetModel             :: !(Maybe Text)
   , packetSkills            :: ![Text]
   , packetMaxTurns          :: !(Maybe Int)
@@ -112,6 +113,7 @@ decodePacketResilient path
                 , packetDescription       = "Inbound prepared .gpatch sketch bundle"
                 , packetPackages          = []
                 , packetExecutor          = "auto"
+                , packetRequestedExecutor = "auto"
                 , packetModel             = Nothing
                 , packetSkills            = []
                 , packetMaxTurns          = Just 4
@@ -255,6 +257,7 @@ decodePacketResilient path
                     , packetDescription       = pDesc
                     , packetPackages          = pPkgs
                     , packetExecutor          = pExec
+                    , packetRequestedExecutor = pExec
                     , packetModel             = pModel
                     , packetSkills            = pSkills
                     , packetMaxTurns          = pMaxTurns
@@ -338,6 +341,7 @@ parseBasicYaml fallbackId txt =
     , packetDescription       = pDesc
     , packetPackages          = pPackages
     , packetExecutor          = pExec
+    , packetRequestedExecutor = pExec
     , packetModel             = Nothing
     , packetSkills            = []
     , packetMaxTurns          = Just 8

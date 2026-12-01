@@ -155,7 +155,7 @@ emitReapedFastImportStream :: ByteString -> Sealed2 GPatch -> ByteString
 emitReapedFastImportStream branchRef (Sealed2 gp) =
   let pIdBytes = unPatchId (gpPatchId gp)
       gpatchRef = gpatchRefPrefix <> pIdBytes
-      commitMsg = "Reaped parallel wave: " <> pIdBytes <> "\n\nAssisted-by: Antigravity (Google DeepMind / Gemini 3.8 Flash)\nOrchestrated-by: Yamaarashi Flow Task Runner\n"
+      commitMsg = "Reaped parallel wave: " <> pIdBytes <> "\n\nAssisted-by: Yamaarashi Patch Reaper\nOrchestrated-by: Yamaarashi Flow Task Runner\n"
       metaPayload = "{\"patch_id\": \"" <> pIdBytes <> "\", \"reaped\": true, \"cohomology_H1\": 0}"
       commits =
         [ (branchRef, commitMsg, [("REAPED_GPATCH.txt", pIdBytes)])

@@ -50,6 +50,9 @@ tests = testGroup "Yamaarashi Flow Scheduler"
   , testProperty "Daemon worker cancellation preserves StateCanceled with zero triage digest" prop_control_cancel_preserves_canceled
   , testProperty "Worker systemd scope wrapper resolves binary and scope arguments" prop_control_wrap_with_systemd
   , testProperty "CLI daemon args parsing obeys options" prop_cli_parse_daemon_args
+  , testProperty "Executor telemetry migration is idempotent and aggregates origins + JSON" prop_telemetry_migration_and_roundtrip
+  , testProperty "Static bypass guard enforces strict-executor and allow-static-override" prop_static_bypass_guard
+  , testProperty "Commit trailer formatter emits dynamic trailers without hardcoded stale model" prop_commit_trailers_dynamic
   ]
 
 -- | 3-step pipeline: nodeA -> nodeB -> nodeC
@@ -638,6 +641,71 @@ prop_control_wrap_with_systemd = property $ do
   let (exe3, args3) = Ctl.wrapWithSystemd False Nothing "0-3" "/path/to/yamaarashi-exec" ["run", "packet.dhall"]
   exe3 === "/path/to/yamaarashi-exec"
   args3 === ["run", "packet.dhall"]
+
+prop_telemetry_migration_and_roundtrip :: Property
+prop_telemetry_migration_and_roundtrip = withTests 1 $ property $ do
+  tmpDir <- evalIO getTemporaryDirectory
+  (dbPath, h) <- evalIO $ openTempFile tmpDir "yama-telemetry-test.sqlite3"
+  evalIO $ hClose h
+  evalIO $ (`finally` removeFile dbPath) $ do
+    -- Idempotent migration check
+    initTaskLedger dbPath
+    initTaskLedger dbPath
+
+    let mkRow pid arc origin outcome mReason diffL wall = ExecutorTelemetryRow
+          { etPacketId          = pid
+          , etArcId             = arc
+          , etRepoDir           = "/tmp/repo"
+          , etAttempt           = 1
+          , etRequestedExecutor = "utai"
+          , etActualExecutor    = "utai"
+          , etProviderModel     = Just "auto/best-coding"
+          , etExecutionOrigin   = origin
+          , etOutcome           = outcome
+          , etFallbackReason    = mReason
+          , etDiffLinesAuthored = diffL
+          , etRepairCycles      = 0
+          , etWallMs            = wall
+          , etTokensIn          = Just 100
+          , etTokensOut         = Just 50
+          }
+    recordExecutorTelemetry dbPath (mkRow "PKT-1" "FRANK-Q03" LiveTier2Agent OutcomePass Nothing 42 1200)
+    recordExecutorTelemetry dbPath (mkRow "PKT-2" "FRANK-Q03" StaticPatchScript OutcomePass (Just "operator_static_override") 10 200)
+    recordExecutorTelemetry dbPath (mkRow "PKT-3" "YAMA-Q03" Tier1Fallback OutcomePass (Just "tier1_fallback") 25 800)
+    recordExecutorTelemetry dbPath (mkRow "PKT-4" "YAMA-Q03" Tier1TriageRepair OutcomeGateFail (Just "triage") 5 500)
+
+    rows <- readExecutorTelemetry dbPath Nothing Nothing Nothing
+    unless (length rows == 4) $
+      error ("Expected 4 telemetry rows, got " ++ show (length rows))
+
+    let summary = aggregateTelemetry rows
+        jsonTxt = renderTelemetryJson summary
+    unless (tsTotalAttempts (tsumOverall summary) == 4) $
+      error ("Expected total_attempts = 4, got " ++ show (tsTotalAttempts (tsumOverall summary)))
+    forM_ ["live_tier2_agent", "static_patch_script", "tier1_fallback", "tier1_triage_repair"] $ \k ->
+      unless (k `T.isInfixOf` jsonTxt) $
+        error ("Missing key in telemetry JSON: " ++ T.unpack k)
+
+prop_static_bypass_guard :: Property
+prop_static_bypass_guard = property $ do
+  decideStaticBypass "utai" True False False === RunLiveAgent
+  decideStaticBypass "utai" True True False === RunStaticScript "operator_static_override"
+  case decideStaticBypass "utai" True False True of
+    RejectStaticBypass msg -> assert ("ERR_STATIC_BYPASS_REJECTED" `T.isInfixOf` msg)
+    other                  -> annotateShow other >> failure
+  decideStaticBypass "auto" True False False === RunStaticScript "script_short_circuit"
+
+prop_commit_trailers_dynamic :: Property
+prop_commit_trailers_dynamic = property $ do
+  let t1 = formatCommitTrailers "utai" (Just "auto/best-coding") (Just "Claude Opus") LiveTier2Agent
+      t2 = formatCommitTrailers "script" Nothing Nothing StaticPatchScript
+  assert ("Assisted-by: Utai (auto/best-coding)" `T.isInfixOf` t1)
+  assert ("Orchestrated-by: Claude Opus" `T.isInfixOf` t1)
+  assert ("Execution-Origin: live_tier2_agent" `T.isInfixOf` t1)
+  assert ("Execution-Origin: static_patch_script" `T.isInfixOf` t2)
+  assert (not (("Gemini " <> "3.8 Flash") `T.isInfixOf` t1))
+  assert (not (("Gemini " <> "3.8 Flash") `T.isInfixOf` t2))
+
 
 
 
