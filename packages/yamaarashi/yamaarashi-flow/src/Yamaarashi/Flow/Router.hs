@@ -326,7 +326,7 @@ classifyThrottleError gw modelId domain mStatus errTxt =
   let lower = T.toLower errTxt
       isEmpty200 = "empty" `T.isInfixOf` lower && ("200" `T.isInfixOf` lower || "content" `T.isInfixOf` lower || "no ```diff" `T.isInfixOf` lower)
       isCreds    = mStatus == Just 402 || "402" `T.isInfixOf` lower || "credits" `T.isInfixOf` lower
-      isUnavail  = mStatus `elem` [Just 401, Just 403, Just 404]
+      isUnavail  = mStatus `elem` [Just 400, Just 401, Just 403, Just 404]
       is429      = mStatus == Just 429 || "429" `T.isInfixOf` lower || "rate limit" `T.isInfixOf` lower || "too many requests" `T.isInfixOf` lower
       is5xx      = mStatus `elem` [Just 503, Just 529] || "503" `T.isInfixOf` lower || "529" `T.isInfixOf` lower || "overloaded" `T.isInfixOf` lower
       isTimeout  = "timed out" `T.isInfixOf` lower || "timeout" `T.isInfixOf` lower || "exit code 28" `T.isInfixOf` lower
@@ -561,7 +561,7 @@ selectCandidates dbPath niche allowMetered isAirgap = do
         not (isMetaRouterAlias (ccModelId c))
         && (allowMetered || ccIsFree c)
         && (not isAirgap || not (ccLogsForTraining c))
-        && not (ccLastProbeStatus c `elem` ["QUARANTINE_UNAVAILABLE", "FAIL_EMPTY_200", "QUARANTINE_CREDITS"])
+        && not (ccLastProbeStatus c `elem` ["QUARANTINE_UNAVAILABLE", "FAIL_EMPTY_200", "QUARANTINE_CREDITS", "FAIL_TRANSPORT"])
         && not (isLeased "gateway_account" (ccThrottleDomain c))
         && not (isLeased "model_pool" (ccGateway c <> ":" <> ccModelId c))
       pool = filter eligible rawCands

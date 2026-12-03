@@ -1538,7 +1538,7 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
               , reqTools    = []
               , reqOptions  = defaultModelOptions { optMaxTokens = Just 32768 }
               }
-        (mRes, meta) <- callOpenAIWithMetaAndTimeout 90 15 profile req
+        (mRes, meta) <- callOpenAIWithMetaAndTimeout 180 15 profile req
         when (meta /= mempty) $ do
           Store.initDaemonStore dbPath
           void $ Lease.recordRateLimitMeta dbPath gw (rlRetryAfterSec meta) (rlRemainingReq meta)
