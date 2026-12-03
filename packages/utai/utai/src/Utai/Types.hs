@@ -21,6 +21,8 @@ module Utai.Types
   , kaggleProfile
   , aiStudioProfile
   , kiloProfile
+  , openrouterProfile
+  , ollamaProfile
 
     -- * Rate Limiting & Passive Leases
   , RateLimitMeta (..)
@@ -37,6 +39,7 @@ data RateLimitMeta = RateLimitMeta
   { rlRetryAfterSec :: !(Maybe Int)
   , rlRemainingReq  :: !(Maybe Int)
   , rlResetHeader   :: !(Maybe Text)
+  , rlHttpStatus    :: !(Maybe Int)
   } deriving stock (Eq, Show, Generic)
 
 instance Semigroup RateLimitMeta where
@@ -44,10 +47,11 @@ instance Semigroup RateLimitMeta where
     { rlRetryAfterSec = rlRetryAfterSec r2 <|> rlRetryAfterSec r1
     , rlRemainingReq  = rlRemainingReq r2 <|> rlRemainingReq r1
     , rlResetHeader   = rlResetHeader r2 <|> rlResetHeader r1
+    , rlHttpStatus    = rlHttpStatus r2 <|> rlHttpStatus r1
     }
 
 instance Monoid RateLimitMeta where
-  mempty = RateLimitMeta Nothing Nothing Nothing
+  mempty = RateLimitMeta Nothing Nothing Nothing Nothing
 
 -- | Provider profile configuration.
 data ProviderProfile = ProviderProfile
@@ -65,11 +69,7 @@ omnirouteProfile = ProviderProfile
   , profileBaseUrl = "http://localhost:20128/v1"
   , profileApiKey  = "sk-nadia-master"
   , profileModels  =
-      [ "auto"
-      , "auto/best-coding"
-      , "auto/best-reasoning"
-      , "auto/best-fast"
-      , "gemini/gemini-3.8-flash"
+      [ "gemini/gemini-3.8-flash"
       , "nvidia/nvidia/nemotron-3-super-120b-a12b"
       , "mistral/codestral-latest"
       ]
@@ -111,13 +111,31 @@ kaggleProfile = ProviderProfile
       ]
   }
 
--- | Kilo.ai free gateway targeting https://api.kilo.ai/api/gateway
+-- | Kilo.ai gateway targeting https://ai-gateway.kilo.ai/api/v1
 kiloProfile :: Maybe Text -> ProviderProfile
 kiloProfile mKey = ProviderProfile
   { profileName    = "kilo"
-  , profileBaseUrl = "https://api.kilo.ai/api/gateway"
+  , profileBaseUrl = "https://ai-gateway.kilo.ai/api/v1"
   , profileApiKey  = maybe "" id mKey
   , profileModels  =
-      [ "particle-ai/particle-1:free"
+      [ "nvidia/nemotron-3-ultra-550b-a55b:free"
       ]
+  }
+
+-- | OpenRouter gateway targeting https://openrouter.ai/api/v1
+openrouterProfile :: Text -> ProviderProfile
+openrouterProfile apiKey = ProviderProfile
+  { profileName    = "openrouter"
+  , profileBaseUrl = "https://openrouter.ai/api/v1"
+  , profileApiKey  = apiKey
+  , profileModels  = []
+  }
+
+-- | Local Ollama OpenAI-compatible endpoint
+ollamaProfile :: Maybe Text -> ProviderProfile
+ollamaProfile mHost = ProviderProfile
+  { profileName    = "ollama"
+  , profileBaseUrl = maybe "http://127.0.0.1:11434/v1" (<> "/v1") mHost
+  , profileApiKey  = ""
+  , profileModels  = []
   }

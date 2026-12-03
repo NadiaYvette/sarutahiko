@@ -55,7 +55,7 @@ genUsage = do
 -- | Generator for simple completion requests.
 genReq :: Gen CompletionReq
 genReq = do
-  model <- Gen.element ["auto/best-coding", "gemini/gemini-3.8-flash", "opencode/space-bunny-free"]
+  model <- Gen.element ["mistral/codestral-latest", "gemini/gemini-3.8-flash", "opencode/space-bunny-free"]
   prompt <- Gen.text (Range.linear 1 50) Gen.alphaNum
   pure CompletionReq
     { reqModel    = model
@@ -117,7 +117,7 @@ prop_l3_option_honesty :: Property
 prop_l3_option_honesty = property $ do
   negTemp <- forAll $ Gen.double (Range.linearFrac (-10.0) (-0.01))
   let req = CompletionReq
-        { reqModel    = "auto/best-coding"
+        { reqModel    = "mistral/codestral-latest"
         , reqMessages = [Message RoleUser "Hello"]
         , reqTools    = []
         , reqOptions  = defaultModelOptions { optTemperature = Just negTemp }

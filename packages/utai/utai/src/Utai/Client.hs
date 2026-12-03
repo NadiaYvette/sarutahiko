@@ -17,6 +17,7 @@ module Utai.Client
   ( -- * Endpoint Dispatch
     callOpenAI
   , callOpenAIWithMeta
+  , callOpenAIWithMetaAndTimeout
   , callOpenAIWithTimeout
   , callOpenAIWithFallback
   , callOpenAIWithFallbackMeta
@@ -86,18 +87,25 @@ callOpenAIWithMetaAndTimeout maxSec connectSec profile req = do
   res <- (do
     (code, outBs, errBs) <- readProcess p
     headerText <- (TE.decodeUtf8With TEE.lenientDecode <$> BS.readFile headerFile) `catch` (\(_ :: SomeException) -> pure "")
-    let meta = parseRateLimitHeaders (T.lines headerText)
+    let headerLines = T.lines headerText
+        meta = parseRateLimitHeaders headerLines
+        mStatus = rlHttpStatus meta
     case code of
       ExitFailure c -> do
         let errTxt = TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict errBs)
         pure (Left ("curl failed with exit code " <> T.pack (show c) <> ": " <> errTxt), meta)
       ExitSuccess -> do
         let outStrict = BSL.toStrict outBs
-        case decodeChatCompletionResp outStrict of
-          Left parseErr ->
-            pure (Left ("Failed to parse completion JSON (" <> parseErr <> "): " <> TE.decodeUtf8With TEE.lenientDecode outStrict), meta)
-          Right resp ->
-            pure (Right resp, meta)
+            outTxt = TE.decodeUtf8With TEE.lenientDecode outStrict
+        case mStatus of
+          Just st | st >= 400 ->
+            pure (Left ("HTTP " <> T.pack (show st) <> ": " <> outTxt), meta)
+          _ ->
+            case decodeChatCompletionResp outStrict of
+              Left parseErr ->
+                pure (Left ("Failed to parse completion JSON (" <> parseErr <> "): " <> outTxt), meta)
+              Right resp ->
+                pure (Right resp, meta)
     ) `finally` (removeFile headerFile `catch` (\(_ :: SomeException) -> pure ()))
   pure res
 
@@ -107,7 +115,15 @@ parseRateLimitHeaders ls = foldl' parseHeaderLine mempty ls
   where
     parseHeaderLine acc line =
       let lower = T.toLower (T.strip line)
-      in if "retry-after:" `T.isPrefixOf` lower
+      in if "http/" `T.isPrefixOf` lower
+           then
+             case T.words lower of
+               (_proto : codeTxt : _) ->
+                 case readMaybe (T.unpack codeTxt) of
+                   Just st -> acc { rlHttpStatus = Just st }
+                   Nothing -> acc
+               _ -> acc
+           else if "retry-after:" `T.isPrefixOf` lower
            then
              let val = T.strip (T.drop (T.length "retry-after:") line)
              in acc { rlRetryAfterSec = readMaybe (T.unpack val) }

@@ -34,6 +34,7 @@ library
         Yamaarashi.Flow.Capability
         Yamaarashi.Flow.Ledger
         Yamaarashi.Flow.PacketCodec
+        Yamaarashi.Flow.Router
         Yamaarashi.Daemon.Control
     build-depends:
         base >= 4.20 && < 5,

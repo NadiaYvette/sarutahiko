@@ -383,6 +383,8 @@ data TelemetryStats = TelemetryStats
   , tsPacketsCompleted  :: !Int
   , tsOrigins           :: !OriginBreakdown
   , tsLiveTier2RatePct  :: !Double
+  , tsAttemptSharePct   :: !Double
+  , tsCompletionRatePct :: !Double
   , tsStaticBypassPct   :: !Double
   , tsDiffLinesAuthored :: !Int
   , tsTotalWallMs       :: !Int64
@@ -398,6 +400,8 @@ instance ToJSON TelemetryStats where
     , "packets_completed"    .= tsPacketsCompleted ts
     , "origins"              .= tsOrigins ts
     , "live_tier2_rate_pct"  .= tsLiveTier2RatePct ts
+    , "attempt_share_pct"    .= tsAttemptSharePct ts
+    , "completion_rate_pct"  .= tsCompletionRatePct ts
     , "static_bypass_pct"    .= tsStaticBypassPct ts
     , "diff_lines_authored"  .= tsDiffLinesAuthored ts
     , "total_wall_ms"        .= tsTotalWallMs ts
@@ -558,6 +562,9 @@ aggregateTelemetry rows =
           t1FbCnt = cntOrigin Tier1Fallback
           t1TrCnt = cntOrigin Tier1TriageRepair
           pct n = if totalAtt == 0 then 0.0 else fromIntegral (n * 100) / fromIntegral totalAtt
+          compPct = if totalAtt == 0 || completedCnt == 0
+                      then 0.0
+                      else fromIntegral (completedCnt * 100) / fromIntegral totalAtt
           diffSum = sum (map etDiffLinesAuthored rs)
           walls   = sortBy compare (map etWallMs rs)
           totalW  = sum walls
@@ -573,6 +580,8 @@ aggregateTelemetry rows =
            , tsPacketsCompleted   = completedCnt
            , tsOrigins            = OriginBreakdown liveCnt statCnt t1FbCnt t1TrCnt
            , tsLiveTier2RatePct   = pct liveCnt
+           , tsAttemptSharePct    = pct liveCnt
+           , tsCompletionRatePct  = compPct
            , tsStaticBypassPct    = pct statCnt
            , tsDiffLinesAuthored  = diffSum
            , tsTotalWallMs        = totalW
@@ -595,8 +604,8 @@ renderTelemetryText (TelemetrySummary overall byArc) =
     renderStats hdr s =
       let ob = tsOrigins s
       in [ hdr
-         , "  Packets Completed : " <> T.pack (show (tsPacketsCompleted s)) <> " (attempts: " <> T.pack (show (tsTotalAttempts s)) <> ")"
-         , "  live_tier2_agent  : " <> T.pack (show (obLiveTier2Agent ob)) <> " (" <> T.pack (show (tsLiveTier2RatePct s)) <> "%)"
+         , "  Packets Completed : " <> T.pack (show (tsPacketsCompleted s)) <> " (attempts: " <> T.pack (show (tsTotalAttempts s)) <> ", completion_rate: " <> T.pack (show (tsCompletionRatePct s)) <> "%)"
+         , "  live_tier2_agent  : " <> T.pack (show (obLiveTier2Agent ob)) <> " (attempt_share: " <> T.pack (show (tsAttemptSharePct s)) <> "%)"
          , "  static_patch_script: " <> T.pack (show (obStaticPatchScript ob)) <> " (" <> T.pack (show (tsStaticBypassPct s)) <> "%)"
          , "  tier1_fallback    : " <> T.pack (show (obTier1Fallback ob))
          , "  tier1_triage_repair: " <> T.pack (show (obTier1TriageRepair ob))

@@ -48,12 +48,16 @@ import Utai
   , RateLimitMeta (..)
   , Role (..)
   , Usage (..)
-  , callOpenAIWithFallbackMeta
+  , callOpenAIWithMetaAndTimeout
   , defaultModelOptions
   , omnirouteProfile
   , opencodeProfile
   , kiloProfile
+  , openrouterProfile
+  , ollamaProfile
   )
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import qualified Yamaarashi.Flow.Router as Router
 import qualified Yamaarashi.Daemon.Lease as Lease
 import qualified Yamaarashi.Daemon.Store as Store
 import Yamaarashi.Sandbox.Bwrap
@@ -183,6 +187,9 @@ main = do
     ("snapshot" : snapArgs)               -> handleSnapshot snapArgs
     ("autoheal" : autoArgs)               -> handleAutoHeal autoArgs
     ("telemetry" : telArgs)               -> handleTelemetryCli telArgs
+    ("pool-status" : poolArgs)            -> handlePoolStatusCli poolArgs
+    ("catalog-import" : catArgs)          -> handleCatalogImportCli catArgs
+    ("catalog-sync" : syncArgs)           -> handleCatalogSyncCli syncArgs
     ["kanban", dbPath]                    -> showKanbanBoard dbPath
     ["kanban"]                            -> showKanbanBoard ".yamaarashi/events.sqlite3"
     ["--help"]                            -> printHelp >> exitSuccess
@@ -436,6 +443,11 @@ printHelp = do
   putStrLn "  snapshot <id> [--title \"...\"] [--verify \"...\"] [--packages \"p1,p2\"]"
   putStrLn "                                       Snapshot workspace diff into a deterministic task packet & runner script"
   putStrLn "  telemetry [<id>]                     Display timing intervals and execution telemetry from the event ledger"
+  putStrLn "  pool-status [--db <p>] [--niche <n>] [--json]"
+  putStrLn "                                       Display candidate scores, active cooldowns, and quarantines"
+  putStrLn "  catalog-import <probe.json> [--db <p>]"
+  putStrLn "                                       Import utai-probe JSON into model_catalog"
+  putStrLn "  catalog-sync [--db <p>]              Run utai-probe -format json and import into model_catalog"
   putStrLn "  kanban [<db-path>]                   Display pure ASCII Kanban projection from task ledger"
   putStrLn "  --help                               Show this help message"
   putStrLn ""
@@ -636,6 +648,65 @@ handleTelemetryCli args = case parseTelOpts args (Nothing, Nothing, Nothing, Not
     parseTelOpts ("--json" : rest) (d, s, a, r, _, l)      = parseTelOpts rest (d, s, a, r, True, l)
     parseTelOpts (x : rest) (d, s, a, r, j, Nothing) | not ("-" `isPrefixOf` x) = parseTelOpts rest (d, s, a, r, j, Just x)
     parseTelOpts (x : _) _ = Left ("Unknown telemetry option: " ++ x)
+
+resolveDefaultDbPath :: Maybe FilePath -> IO FilePath
+resolveDefaultDbPath (Just p) = pure p
+resolveDefaultDbPath Nothing  = do
+  eRoot <- try @SomeException (readProcess_ (proc "git" ["rev-parse", "--show-toplevel"]))
+  case eRoot of
+    Right (rootOut, _) -> pure (T.unpack (T.strip (TE.decodeUtf8 (BSC.toStrict rootOut))) </> ".yamaarashi" </> "events.sqlite3")
+    Left _ -> pure ".yamaarashi/events.sqlite3"
+
+handlePoolStatusCli :: [String] -> IO ()
+handlePoolStatusCli args = case parsePoolOpts args (Nothing, Router.NicheSystemsTyped, False) of
+  Left err -> putStrLn ("Error: " ++ err) >> exitFailure
+  Right (mDb, niche, asJson) -> do
+    dbPath <- resolveDefaultDbPath mDb
+    createDirectoryIfMissing True (takeDirectory dbPath)
+    out <- if asJson
+      then Router.renderPoolStatusJson dbPath niche
+      else Router.renderPoolStatusText dbPath niche
+    TIO.putStr out
+  where
+    parsePoolOpts [] acc = Right acc
+    parsePoolOpts ("--db" : p : rest) (_, n, j) = parsePoolOpts rest (Just p, n, j)
+    parsePoolOpts ("--niche" : n : rest) (d, _, j) = case Router.parseTaskNiche (T.pack n) of
+      Just parsed -> parsePoolOpts rest (d, parsed, j)
+      Nothing     -> Left ("Unknown niche: " ++ n ++ " (expected systems-typed|tooling-plumbing|docs-triage)")
+    parsePoolOpts ("--json" : rest) (d, n, _) = parsePoolOpts rest (d, n, True)
+    parsePoolOpts (x : _) _ = Left ("Unknown pool-status option: " ++ x)
+
+handleCatalogImportCli :: [String] -> IO ()
+handleCatalogImportCli args = case parseCatOpts args (Nothing, Nothing) of
+  Left err -> putStrLn ("Error: " ++ err) >> exitFailure
+  Right (Nothing, _) -> putStrLn "Usage: yamaarashi-exec catalog-import <probe.json> [--db <path>]" >> exitFailure
+  Right (Just jsonPath, mDb) -> do
+    dbPath <- resolveDefaultDbPath mDb
+    createDirectoryIfMissing True (takeDirectory dbPath)
+    res <- Router.importCatalogFile dbPath jsonPath
+    case res of
+      Left err -> putStrLn ("Error: " ++ T.unpack err) >> exitFailure
+      Right n  -> putStrLn $ "Imported " ++ show n ++ " catalog entries into " ++ dbPath
+  where
+    parseCatOpts [] acc = Right acc
+    parseCatOpts ("--db" : p : rest) (jf, _) = parseCatOpts rest (jf, Just p)
+    parseCatOpts (p : rest) (Nothing, db) | not ("-" `isPrefixOf` p) = parseCatOpts rest (Just p, db)
+    parseCatOpts (x : _) _ = Left ("Unknown catalog-import option: " ++ x)
+
+handleCatalogSyncCli :: [String] -> IO ()
+handleCatalogSyncCli args = case parseSyncOpts args Nothing of
+  Left err -> putStrLn ("Error: " ++ err) >> exitFailure
+  Right mDb -> do
+    dbPath <- resolveDefaultDbPath mDb
+    createDirectoryIfMissing True (takeDirectory dbPath)
+    res <- Router.syncCatalogViaProbe dbPath
+    case res of
+      Left err -> putStrLn ("Error: " ++ T.unpack err) >> exitFailure
+      Right n  -> putStrLn $ "Synced " ++ show n ++ " catalog entries into " ++ dbPath
+  where
+    parseSyncOpts [] acc = Right acc
+    parseSyncOpts ("--db" : p : rest) _ = parseSyncOpts rest (Just p)
+    parseSyncOpts (x : _) _ = Left ("Unknown catalog-sync option: " ++ x)
 
 showTelemetry :: Maybe Text -> IO ()
 showTelemetry mTargetId = do
@@ -1213,16 +1284,6 @@ runSarutahikoStep wtDir packet dbPath mRepairPrompt attempt = do
       logEvent dbPath tId "SARUTAHIKO_FAILED" errMsg
       pure (Left errMsg)
 
--- | Check if an error message represents a rate limit / 429 quota exhaustion.
-isRateLimited :: Text -> Bool
-isRateLimited err =
-  let lower = T.toLower err
-  in "429" `T.isInfixOf` lower
-     || "rate limit" `T.isInfixOf` lower
-     || "quota" `T.isInfixOf` lower
-     || "resource_exhausted" `T.isInfixOf` lower
-     || "profiles exhausted" `T.isInfixOf` lower
-
 -- | Direct-connexion protocol for the Utai executor: the model has no file
 -- tools, so it must emit its work as fenced unified-diff blocks which the
 -- runner applies to the worktree with `git apply`.
@@ -1419,7 +1480,26 @@ buildUtaiContext wtDir packet = do
                 then walkFiles p (d - 1)
                 else pure [p]  -- include all files; read happens at embed time
 
--- | Delegate task execution directly to Utai native LLM client.
+-- | Resolve a ProviderProfile for a given gateway name and model.
+profileForCandidate :: Text -> Text -> IO ProviderProfile
+profileForCandidate gw modelId = case gw of
+  "kilo" -> do
+    mKey <- lookupEnv "KILO_API_KEY"
+    let p = kiloProfile (T.pack <$> mKey)
+    pure p { profileModels = [modelId] }
+  "openrouter" -> do
+    mKey <- lookupEnv "OPENROUTER_API_KEY"
+    let p = openrouterProfile (maybe "" T.pack mKey)
+    pure p { profileModels = [modelId] }
+  "ollama" -> do
+    mHost <- lookupEnv "OLLAMA_HOST"
+    let p = ollamaProfile (T.pack <$> mHost)
+    pure p { profileModels = [modelId] }
+  "opencode" -> pure opencodeProfile { profileModels = [modelId] }
+  _          -> pure omnirouteProfile { profileModels = [modelId] }
+
+-- | Delegate task execution directly to Utai native LLM client with
+-- adaptive multi-gateway selection and fail-fast 429/5xx rotation.
 runUtaiStep :: FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either (Text, StepMeta) StepMeta)
 runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
   let tId = packetId packet
@@ -1428,66 +1508,93 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
         Nothing -> buildWorkerPrompt packet
   repoContext <- buildUtaiContext wtDir packet
   let promptContent = basePrompt <> "\n" <> repoContext <> utaiDiffInstructions
-  let targetModel = case packetModel packet of
-        Just m  -> m
-        Nothing -> "auto/best-coding"
       budgetSec = maybe 600 id (packetRunBudget packet)
+      niche = Router.inferTaskNiche (packetSkills packet)
+      isAirgap = Router.isAirgapPacket (packetSkills packet) (packetId packet) (packetDescription packet)
 
-  logEvent dbPath tId "UTAI_SPAWNED" ("Utai native client querying " <> targetModel <> " (attempt " <> T.pack (show attempt) <> ")")
-  putStrLn $ "=== [yamaarashi-exec] Querying native Utai client (model: " ++ T.unpack targetModel ++ ", attempt " ++ show attempt ++ ") ==="
+  candidates <- case packetModel packet of
+    Just m -> pure [Router.CatalogCandidate "omniroute" m "omniroute:explicit" 128000 True False "EXPLICIT" 0 0.7 0.7 0.7]
+    Nothing -> map Router.scCandidate <$> Router.selectCandidates dbPath niche (packetAllowMetered packet) isAirgap
 
-  -- Persist the exact prompt so failures can be debugged post-hoc.
   let logDir0 = takeDirectory dbPath </> "logs"
   createDirectoryIfMissing True logDir0
   TIO.writeFile (logDir0 </> (T.unpack tId ++ "-utai-attempt" ++ show attempt ++ "-prompt.md")) promptContent
 
-  let req = CompletionReq
-        { reqModel    = targetModel
-        , reqMessages = [Message RoleUser promptContent]
-        , reqTools    = []
-        -- Reasoning backends burn completion budget on traces before
-        -- emitting content; a generous cap keeps the diff output from
-        -- being truncated into empty responses.
-        , reqOptions  = defaultModelOptions { optMaxTokens = Just 32768 }
-        }
-      primaryProfile = omnirouteProfile { profileModels = [targetModel] }
-      fallbackProfiles = [primaryProfile, opencodeProfile, kiloProfile Nothing]
-
-      queryWithBackoff backoffAttempt maxBackoffs = do
-        (mRes, meta) <- callOpenAIWithFallbackMeta fallbackProfiles req
-        let recordMeta retrySec remReq = do
-              Store.initDaemonStore dbPath
-              void $ Lease.recordRateLimitMeta dbPath (profileName primaryProfile) retrySec remReq
+  let dispatchLoop [] lastErr = pure (Left (fromMaybe "No eligible utai candidates available" lastErr, "none"))
+      dispatchLoop (cand : rest) _ = do
+        let gw = Router.ccGateway cand
+            mid = Router.ccModelId cand
+            dom = Router.ccThrottleDomain cand
+        logEvent dbPath tId "UTAI_SPAWNED" ("Utai querying " <> gw <> "/" <> mid <> " (attempt " <> T.pack (show attempt) <> ")")
+        putStrLn $ "=== [yamaarashi-exec] Querying native Utai client (" ++ T.unpack gw ++ "/" ++ T.unpack mid ++ ", attempt " ++ show attempt ++ ") ==="
+        waitMs <- Router.openrouterPaceWaitMs dbPath dom
+        when (waitMs > 0) $ threadDelay (waitMs * 1000)
+        nowMs <- floor . (* 1000) <$> getPOSIXTime
+        Router.recordRequestDispatch dbPath dom nowMs
+        profile <- profileForCandidate gw mid
+        let req = CompletionReq
+              { reqModel    = mid
+              , reqMessages = [Message RoleUser promptContent]
+              , reqTools    = []
+              , reqOptions  = defaultModelOptions { optMaxTokens = Just 32768 }
+              }
+        (mRes, meta) <- callOpenAIWithMetaAndTimeout 90 15 profile req
         when (meta /= mempty) $ do
-          recordMeta (rlRetryAfterSec meta) (rlRemainingReq meta)
+          Store.initDaemonStore dbPath
+          void $ Lease.recordRateLimitMeta dbPath gw (rlRetryAfterSec meta) (rlRemainingReq meta)
+        let recordRateLimitedRow reason = do
+              let row = ExecutorTelemetryRow
+                    { etPacketId          = tId
+                    , etArcId             = fromMaybe "ARC-DEFAULT" (packetArcId packet)
+                    , etRepoDir           = T.pack wtDir
+                    , etAttempt           = attempt
+                    , etRequestedExecutor = packetRequestedExecutor packet
+                    , etActualExecutor    = "utai"
+                    , etProviderModel     = Just (gw <> "/" <> mid)
+                    , etExecutionOrigin   = LiveTier2Agent
+                    , etOutcome           = OutcomeRateLimited
+                    , etFallbackReason    = Just reason
+                    , etDiffLinesAuthored = 0
+                    , etRepairCycles      = attempt - 1
+                    , etWallMs            = 0
+                    , etTokensIn          = Nothing
+                    , etTokensOut         = Nothing
+                    }
+              recordExecutorTelemetry dbPath row
         case mRes of
-          Left err | isRateLimited err -> do
-            let delaySec = maybe (10 * (2 ^ (backoffAttempt - 1))) id (rlRetryAfterSec meta)
-            recordMeta (Just delaySec) (rlRemainingReq meta)
-            if backoffAttempt < maxBackoffs
-              then do
-                putStrLn $ "=== [yamaarashi-exec] HTTP 429 / Rate Limit detected. Delayed queue backoff: waiting " ++ show delaySec ++ "s (backoff " ++ show backoffAttempt ++ "/" ++ show maxBackoffs ++ ") ==="
-                logEvent dbPath tId "UTAI_RATE_LIMITED" ("Backoff " <> T.pack (show backoffAttempt) <> ": sleeping " <> T.pack (show delaySec) <> "s without tier escalation")
-                threadDelay (delaySec * 1000000)
-                queryWithBackoff (backoffAttempt + 1) maxBackoffs
-              else pure (Left err)
-          Left err -> pure (Left err)
-          Right resp -> pure (Right resp)
+          Right resp | not (T.null (T.strip (respContent resp))) ->
+            pure (Right (gw <> "/" <> mid, resp))
+          Right _ -> do
+            let reason = "fail_empty_200"
+            Router.recordThrottleEvent dbPath (Router.Level2ModelPool gw mid) 86400 True reason
+            logEvent dbPath tId "UTAI_RATE_LIMITED" ("Empty 200 from " <> gw <> "/" <> mid <> "; rotating")
+            recordRateLimitedRow reason
+            dispatchLoop rest (Just ("Empty 200 response from " <> gw <> "/" <> mid))
+          Left err -> do
+            case Router.classifyThrottleError gw mid dom (rlHttpStatus meta) err of
+              Just (scope, durSec, isQ, reason) -> do
+                Router.recordThrottleEvent dbPath scope durSec isQ reason
+                logEvent dbPath tId "UTAI_RATE_LIMITED" (reason <> " on " <> gw <> "/" <> mid <> "; rotating immediately")
+                putStrLn $ "=== [yamaarashi-exec] Fail-fast rotation (" ++ T.unpack reason ++ ") away from " ++ T.unpack gw ++ "/" ++ T.unpack mid ++ " ==="
+                recordRateLimitedRow reason
+                dispatchLoop rest (Just err)
+              Nothing ->
+                pure (Left (err, gw <> "/" <> mid))
 
-  mRes <- timeout (budgetSec * 1000000) (queryWithBackoff (1 :: Int) (3 :: Int))
-  let baseMeta = StepMeta "utai" (Just targetModel) LiveTier2Agent Nothing Nothing Nothing
+  mRes <- timeout (budgetSec * 1000000) (dispatchLoop candidates Nothing)
+  let baseMeta modelLabel = StepMeta "utai" (Just modelLabel) LiveTier2Agent Nothing Nothing Nothing
   case mRes of
     Nothing -> do
       let errMsg = "Utai invocation exceeded the packet run_budget of " <> T.pack (show budgetSec) <> "s"
       logEvent dbPath tId "UTAI_TIMEOUT" errMsg
-      pure (Left (errMsg, baseMeta))
-    Just (Left err) -> do
+      pure (Left (errMsg, baseMeta "timeout"))
+    Just (Left (err, modelLabel)) -> do
       let errMsg = "Utai invocation failed: " <> err
       logEvent dbPath tId "UTAI_FAILED" errMsg
-      pure (Left (errMsg, baseMeta))
-    Just (Right resp) -> do
+      pure (Left (errMsg, baseMeta modelLabel))
+    Just (Right (modelLabel, resp)) -> do
       let usage = respUsage resp
-          respMeta = baseMeta
+          respMeta = (baseMeta modelLabel)
             { smTokensIn  = Just (fromIntegral (usageInputTokens usage))
             , smTokensOut = Just (fromIntegral (usageOutputTokens usage))
             }

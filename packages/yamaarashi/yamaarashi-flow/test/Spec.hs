@@ -28,6 +28,9 @@ import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import Test.Tasty
 import Test.Tasty.Hedgehog
 import Yamaarashi.Flow
+import qualified Yamaarashi.Flow.Router as Router
+import qualified Data.ByteString.Lazy as BSL
+import qualified Data.Text.Encoding as TE
 import qualified Yamaarashi.Daemon.Control as Ctl
 import qualified Yamaarashi.Daemon.Store as Store
 
@@ -53,6 +56,12 @@ tests = testGroup "Yamaarashi Flow Scheduler"
   , testProperty "Executor telemetry migration is idempotent and aggregates origins + JSON" prop_telemetry_migration_and_roundtrip
   , testProperty "Static bypass guard enforces strict-executor and allow-static-override" prop_static_bypass_guard
   , testProperty "Commit trailer formatter emits dynamic trailers without hardcoded stale model" prop_commit_trailers_dynamic
+  , testProperty "Router Level-1 openrouter:free 429 locks out OpenRouter while keeping Kilo & Ollama" prop_router_level1_lockout
+  , testProperty "Router Level-2 model 429 locks out only that model on same gateway" prop_router_level2_isolation
+  , testProperty "Router FAIL_EMPTY_200 and 403 classify as quarantine" prop_router_quarantine_classification
+  , testProperty "Router airgap packet excludes logs_for_training models" prop_router_airgap_exclusion
+  , testProperty "Router UCB scorer ranks high-pass above failing while exploring T=0" prop_router_ucb_scoring
+  , testProperty "Telemetry distinguishes 100% attempt share from 0% completion rate" prop_telemetry_attempt_vs_completion
   ]
 
 -- | 3-step pipeline: nodeA -> nodeB -> nodeC
@@ -659,7 +668,7 @@ prop_telemetry_migration_and_roundtrip = withTests 1 $ property $ do
           , etAttempt           = 1
           , etRequestedExecutor = "utai"
           , etActualExecutor    = "utai"
-          , etProviderModel     = Just "auto/best-coding"
+          , etProviderModel     = Just "mistral/codestral-latest"
           , etExecutionOrigin   = origin
           , etOutcome           = outcome
           , etFallbackReason    = mReason
@@ -697,14 +706,102 @@ prop_static_bypass_guard = property $ do
 
 prop_commit_trailers_dynamic :: Property
 prop_commit_trailers_dynamic = property $ do
-  let t1 = formatCommitTrailers "utai" (Just "auto/best-coding") (Just "Claude Opus") LiveTier2Agent
+  let t1 = formatCommitTrailers "utai" (Just "mistral/codestral-latest") (Just "Claude Opus") LiveTier2Agent
       t2 = formatCommitTrailers "script" Nothing Nothing StaticPatchScript
-  assert ("Assisted-by: Utai (auto/best-coding)" `T.isInfixOf` t1)
+  assert ("Assisted-by: Utai (mistral/codestral-latest)" `T.isInfixOf` t1)
   assert ("Orchestrated-by: Claude Opus" `T.isInfixOf` t1)
   assert ("Execution-Origin: live_tier2_agent" `T.isInfixOf` t1)
   assert ("Execution-Origin: static_patch_script" `T.isInfixOf` t2)
   assert (not (("Gemini " <> "3.8 Flash") `T.isInfixOf` t1))
   assert (not (("Gemini " <> "3.8 Flash") `T.isInfixOf` t2))
+
+sampleCatalogJson :: BSL.ByteString
+sampleCatalogJson = BSL.fromStrict $ TE.encodeUtf8 $ T.unlines
+  [ "{\"schema_version\":\"0.1.0\",\"results\":["
+  , "  {\"gateway\":\"openrouter\",\"model_id\":\"or/modelA:free\",\"throttle_domain\":\"openrouter:free\",\"context_length\":128000,\"is_free\":true,\"logs_for_training\":true,\"status\":\"PASS_TOOL\",\"latency_ms\":500,\"niche_priors\":{\"systems-typed\":0.7,\"tooling-plumbing\":0.7,\"docs-triage\":0.7}},"
+  , "  {\"gateway\":\"openrouter\",\"model_id\":\"or/modelB:free\",\"throttle_domain\":\"openrouter:free\",\"context_length\":128000,\"is_free\":true,\"logs_for_training\":false,\"status\":\"PASS_TOOL\",\"latency_ms\":600,\"niche_priors\":{\"systems-typed\":0.65,\"tooling-plumbing\":0.65,\"docs-triage\":0.65}},"
+  , "  {\"gateway\":\"kilo\",\"model_id\":\"kilo/modelK:free\",\"throttle_domain\":\"kilo:ip-anon\",\"context_length\":128000,\"is_free\":true,\"logs_for_training\":false,\"status\":\"PASS_TOOL\",\"latency_ms\":700,\"niche_priors\":{\"systems-typed\":0.68,\"tooling-plumbing\":0.68,\"docs-triage\":0.68}}"
+  , "]}"
+  ]
+
+withTempRouterDb :: (FilePath -> IO a) -> IO a
+withTempRouterDb action = do
+  tmpDir <- getTemporaryDirectory
+  (dbPath, h) <- openTempFile tmpDir "yama-router-test.sqlite3"
+  hClose h
+  finally (action dbPath) (removeFile dbPath)
+
+prop_router_level1_lockout :: Property
+prop_router_level1_lockout = withTests 1 $ property $ do
+  evalIO $ withTempRouterDb $ \dbPath -> do
+    _ <- Router.importCatalogBytes dbPath sampleCatalogJson
+    Router.recordThrottleEvent dbPath (Router.Level1GatewayAccount "openrouter:free") 60 False "level1_gateway_429:openrouter:free"
+    cands <- Router.selectCandidates dbPath Router.NicheSystemsTyped False False
+    let ids = map (Router.ccModelId . Router.scCandidate) cands
+    when ("or/modelA:free" `elem` ids || "or/modelB:free" `elem` ids) $
+      error ("Expected OpenRouter models to be locked out, got: " ++ show ids)
+    unless ("kilo/modelK:free" `elem` ids && any (\c -> Router.ccGateway (Router.scCandidate c) == "ollama") cands) $
+      error ("Expected kilo and ollama to remain eligible, got: " ++ show ids)
+
+prop_router_level2_isolation :: Property
+prop_router_level2_isolation = withTests 1 $ property $ do
+  evalIO $ withTempRouterDb $ \dbPath -> do
+    _ <- Router.importCatalogBytes dbPath sampleCatalogJson
+    Router.recordThrottleEvent dbPath (Router.Level2ModelPool "openrouter" "or/modelA:free") 60 False "level2_model_429:or/modelA:free"
+    cands <- Router.selectCandidates dbPath Router.NicheSystemsTyped False False
+    let ids = map (Router.ccModelId . Router.scCandidate) cands
+    when ("or/modelA:free" `elem` ids) $
+      error ("Expected modelA to be locked out, got: " ++ show ids)
+    unless ("or/modelB:free" `elem` ids) $
+      error ("Expected modelB on openrouter to remain eligible, got: " ++ show ids)
+
+prop_router_quarantine_classification :: Property
+prop_router_quarantine_classification = property $ do
+  case Router.classifyThrottleError "openrouter" "m1" "openrouter:free" (Just 403) "Forbidden" of
+    Just (Router.Level2ModelPool "openrouter" "m1", _, True, _) -> success
+    other -> annotateShow other >> failure
+  case Router.classifyThrottleError "kilo" "m2" "kilo:ip-anon" (Just 200) "Empty 200 content" of
+    Just (Router.Level2ModelPool "kilo" "m2", _, True, "fail_empty_200") -> success
+    other -> annotateShow other >> failure
+
+prop_router_airgap_exclusion :: Property
+prop_router_airgap_exclusion = withTests 1 $ property $ do
+  evalIO $ withTempRouterDb $ \dbPath -> do
+    _ <- Router.importCatalogBytes dbPath sampleCatalogJson
+    cands <- Router.selectCandidates dbPath Router.NicheSystemsTyped False True
+    let ids = map (Router.ccModelId . Router.scCandidate) cands
+    when ("or/modelA:free" `elem` ids) $
+      error ("Expected logs_for_training=true model to be excluded on airgap packet, got: " ++ show ids)
+    unless ("or/modelB:free" `elem` ids && "kilo/modelK:free" `elem` ids) $
+      error ("Expected non-logging models to remain eligible, got: " ++ show ids)
+
+prop_router_ucb_scoring :: Property
+prop_router_ucb_scoring = property $ do
+  let candA = Router.CatalogCandidate "kilo" "good" "kilo:ip-anon" 128000 True False "PASS_TOOL" 500 0.7 0.7 0.7
+      candB = Router.CatalogCandidate "kilo" "bad"  "kilo:ip-anon" 128000 True False "PASS_TOOL" 500 0.7 0.7 0.7
+      candC = Router.CatalogCandidate "kilo" "new"  "kilo:ip-anon" 128000 True False "PASS_TOOL" 500 0.7 0.7 0.7
+      stGood = Just (Router.ModelTelemetryStats 10 9 10)
+      stBad  = Just (Router.ModelTelemetryStats 10 0 1)
+      scGood = Router.scoreCandidate 20 Router.NicheSystemsTyped candA stGood
+      scBad  = Router.scoreCandidate 20 Router.NicheSystemsTyped candB stBad
+      scNew  = Router.scoreCandidate 20 Router.NicheSystemsTyped candC Nothing
+  assert (scGood > scBad)
+  assert (scNew > scBad)
+
+prop_telemetry_attempt_vs_completion :: Property
+prop_telemetry_attempt_vs_completion = property $ do
+  let failRow = ExecutorTelemetryRow
+        { etPacketId = "P1", etArcId = "A1", etRepoDir = "/tmp", etAttempt = 1
+        , etRequestedExecutor = "utai", etActualExecutor = "utai"
+        , etProviderModel = Just "kilo/m", etExecutionOrigin = LiveTier2Agent
+        , etOutcome = OutcomeRateLimited, etFallbackReason = Just "429"
+        , etDiffLinesAuthored = 0, etRepairCycles = 0, etWallMs = 100
+        , etTokensIn = Nothing, etTokensOut = Nothing
+        }
+      s = tsumOverall (aggregateTelemetry [failRow, failRow])
+  tsPacketsCompleted s === 0
+  tsAttemptSharePct s === 100.0
+  tsCompletionRatePct s === 0.0
 
 
 
