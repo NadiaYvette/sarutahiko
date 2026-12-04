@@ -190,6 +190,7 @@ main = do
     ("pool-status" : poolArgs)            -> handlePoolStatusCli poolArgs
     ("catalog-import" : catArgs)          -> handleCatalogImportCli catArgs
     ("catalog-sync" : syncArgs)           -> handleCatalogSyncCli syncArgs
+    ("trace" : traceArgs)                 -> handleTraceCli traceArgs
     ["kanban", dbPath]                    -> showKanbanBoard dbPath
     ["kanban"]                            -> showKanbanBoard ".yamaarashi/events.sqlite3"
     ["--help"]                            -> printHelp >> exitSuccess
@@ -448,6 +449,8 @@ printHelp = do
   putStrLn "  catalog-import <probe.json> [--db <p>]"
   putStrLn "                                       Import utai-probe JSON into model_catalog"
   putStrLn "  catalog-sync [--db <p>]              Run utai-probe -format json and import into model_catalog"
+  putStrLn "  trace <packetId> [--repo <dir>] [--json]"
+  putStrLn "                                       Summarize flushed per-turn JSONL trace for a packet"
   putStrLn "  kanban [<db-path>]                   Display pure ASCII Kanban projection from task ledger"
   putStrLn "  --help                               Show this help message"
   putStrLn ""
@@ -707,6 +710,40 @@ handleCatalogSyncCli args = case parseSyncOpts args Nothing of
     parseSyncOpts [] acc = Right acc
     parseSyncOpts ("--db" : p : rest) _ = parseSyncOpts rest (Just p)
     parseSyncOpts (x : _) _ = Left ("Unknown catalog-sync option: " ++ x)
+
+handleTraceCli :: [String] -> IO ()
+handleTraceCli args = case parseTraceOpts args (Nothing, Nothing, False) of
+  Left err -> putStrLn ("Error: " ++ err) >> exitFailure
+  Right (Nothing, _, _) -> putStrLn "Usage: yamaarashi-exec trace <packetId> [--repo <dir>] [--json]" >> exitFailure
+  Right (Just pktId, mRepo, asJson) -> do
+    repoRoot <- case mRepo of
+      Just r  -> pure r
+      Nothing -> do
+        eRoot <- try @SomeException (readProcess_ (proc "git" ["rev-parse", "--show-toplevel"]))
+        case eRoot of
+          Right (rootOut, _) -> pure (T.unpack (T.strip (TE.decodeUtf8 (BSC.toStrict rootOut))))
+          Left _ -> pure "."
+    let traceDir = repoRoot </> ".yamaarashi" </> "traces"
+    dirEx <- doesDirectoryExist traceDir
+    if not dirEx
+      then putStrLn ("No traces directory found at: " ++ traceDir) >> exitFailure
+      else do
+        files <- listDirectory traceDir
+        let prefix = T.unpack pktId ++ "-att"
+            matching = sortBy (flip compare) [ traceDir </> f | f <- files, prefix `isPrefixOf` f, ".jsonl" `isSuffixOf` f ]
+        case matching of
+          [] -> putStrLn ("No trace files found for packet: " ++ T.unpack pktId) >> exitFailure
+          (latest : _) -> do
+            res <- Router.summarizeTraceFile latest
+            case res of
+              Left err -> putStrLn ("Error: " ++ T.unpack err) >> exitFailure
+              Right sm -> TIO.putStrLn $ if asJson then Router.renderTraceSummaryJson sm else Router.renderTraceSummaryText sm
+  where
+    parseTraceOpts [] acc = Right acc
+    parseTraceOpts ("--repo" : r : rest) (p, _, j) = parseTraceOpts rest (p, Just r, j)
+    parseTraceOpts ("--json" : rest) (p, r, _) = parseTraceOpts rest (p, r, True)
+    parseTraceOpts (p : rest) (Nothing, r, j) | not ("-" `isPrefixOf` p) = parseTraceOpts rest (Just (T.pack p), r, j)
+    parseTraceOpts (x : _) _ = Left ("Unknown trace option: " ++ x)
 
 showTelemetry :: Maybe Text -> IO ()
 showTelemetry mTargetId = do
@@ -1517,11 +1554,12 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
     Nothing -> map Router.scCandidate <$> Router.selectCandidates dbPath niche (packetAllowMetered packet) isAirgap
 
   let logDir0 = takeDirectory dbPath </> "logs"
+      tracePath = Router.traceFilePath (takeDirectory (takeDirectory dbPath)) tId attempt
   createDirectoryIfMissing True logDir0
   TIO.writeFile (logDir0 </> (T.unpack tId ++ "-utai-attempt" ++ show attempt ++ "-prompt.md")) promptContent
 
-  let dispatchLoop [] lastErr = pure (Left (fromMaybe "No eligible utai candidates available" lastErr, "none"))
-      dispatchLoop (cand : rest) _ = do
+  let dispatchLoop _ [] lastErr = pure (Left (fromMaybe "No eligible utai candidates available" lastErr, "none"))
+      dispatchLoop turnIdx (cand : rest) _ = do
         let gw = Router.ccGateway cand
             mid = Router.ccModelId cand
             dom = Router.ccThrottleDomain cand
@@ -1538,7 +1576,10 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
               , reqTools    = []
               , reqOptions  = defaultModelOptions { optMaxTokens = Just 32768 }
               }
+        tCallStart <- getMonotonicTimeNSec
         (mRes, meta) <- callOpenAIWithMetaAndTimeout 180 15 profile req
+        tCallEnd <- getMonotonicTimeNSec
+        let callWallMs = max 1 (fromIntegral ((tCallEnd - tCallStart) `div` 1000000))
         when (meta /= mempty) $ do
           Store.initDaemonStore dbPath
           void $ Lease.recordRateLimitMeta dbPath gw (rlRetryAfterSec meta) (rlRemainingReq meta)
@@ -1556,36 +1597,95 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
                     , etFallbackReason    = Just reason
                     , etDiffLinesAuthored = 0
                     , etRepairCycles      = attempt - 1
-                    , etWallMs            = 0
+                    , etWallMs            = callWallMs
                     , etTokensIn          = Nothing
                     , etTokensOut         = Nothing
                     }
               recordExecutorTelemetry dbPath row
         case mRes of
-          Right resp | not (T.null (T.strip (respContent resp))) ->
+          Right resp | not (T.null (T.strip (respContent resp))) -> do
+            let usage = respUsage resp
+            Router.appendTurnTrace tracePath Router.TurnTraceEntry
+              { Router.tteTurnIdx          = turnIdx
+              , Router.tteGateway          = gw
+              , Router.tteModelId          = mid
+              , Router.tteTurnMs           = callWallMs
+              , Router.ttePromptTokens     = usageInputTokens usage
+              , Router.tteCompletionTokens = usageOutputTokens usage
+              , Router.tteFinishReason     = "completed"
+              , Router.tteToolCalls        = []
+              , Router.tteFilesMutated     = []
+              }
             pure (Right (gw <> "/" <> mid, resp))
           Right _ -> do
             let reason = "fail_empty_200"
+            Router.appendTurnTrace tracePath Router.TurnTraceEntry
+              { Router.tteTurnIdx          = turnIdx
+              , Router.tteGateway          = gw
+              , Router.tteModelId          = mid
+              , Router.tteTurnMs           = callWallMs
+              , Router.ttePromptTokens     = 0
+              , Router.tteCompletionTokens = 0
+              , Router.tteFinishReason     = "rate_limited"
+              , Router.tteToolCalls        = []
+              , Router.tteFilesMutated     = []
+              }
             Router.recordThrottleEvent dbPath (Router.Level2ModelPool gw mid) 86400 True reason
             logEvent dbPath tId "UTAI_RATE_LIMITED" ("Empty 200 from " <> gw <> "/" <> mid <> "; rotating")
             recordRateLimitedRow reason
-            dispatchLoop rest (Just ("Empty 200 response from " <> gw <> "/" <> mid))
+            dispatchLoop (turnIdx + 1) rest (Just ("Empty 200 response from " <> gw <> "/" <> mid))
           Left err -> do
             case Router.classifyThrottleError gw mid dom (rlHttpStatus meta) err of
               Just (scope, durSec, isQ, reason) -> do
+                Router.appendTurnTrace tracePath Router.TurnTraceEntry
+                  { Router.tteTurnIdx          = turnIdx
+                  , Router.tteGateway          = gw
+                  , Router.tteModelId          = mid
+                  , Router.tteTurnMs           = callWallMs
+                  , Router.ttePromptTokens     = 0
+                  , Router.tteCompletionTokens = 0
+                  , Router.tteFinishReason     = if "timeout" `T.isInfixOf` reason then "timeout" else "http_error"
+                  , Router.tteToolCalls        = []
+                  , Router.tteFilesMutated     = []
+                  }
                 Router.recordThrottleEvent dbPath scope durSec isQ reason
                 logEvent dbPath tId "UTAI_RATE_LIMITED" (reason <> " on " <> gw <> "/" <> mid <> "; rotating immediately")
                 putStrLn $ "=== [yamaarashi-exec] Fail-fast rotation (" ++ T.unpack reason ++ ") away from " ++ T.unpack gw ++ "/" ++ T.unpack mid ++ " ==="
                 recordRateLimitedRow reason
-                dispatchLoop rest (Just err)
-              Nothing ->
+                dispatchLoop (turnIdx + 1) rest (Just err)
+              Nothing -> do
+                Router.appendTurnTrace tracePath Router.TurnTraceEntry
+                  { Router.tteTurnIdx          = turnIdx
+                  , Router.tteGateway          = gw
+                  , Router.tteModelId          = mid
+                  , Router.tteTurnMs           = callWallMs
+                  , Router.ttePromptTokens     = 0
+                  , Router.tteCompletionTokens = 0
+                  , Router.tteFinishReason     = "http_error"
+                  , Router.tteToolCalls        = []
+                  , Router.tteFilesMutated     = []
+                  }
                 pure (Left (err, gw <> "/" <> mid))
 
-  mRes <- timeout (budgetSec * 1000000) (dispatchLoop candidates Nothing)
-  let baseMeta modelLabel = StepMeta "utai" (Just modelLabel) LiveTier2Agent Nothing Nothing Nothing
+  tBudgetStart <- getMonotonicTimeNSec
+  mRes <- timeout (budgetSec * 1000000) (dispatchLoop 1 candidates Nothing)
+  tBudgetEnd <- getMonotonicTimeNSec
+  let budgetWallMs = max 1 (fromIntegral ((tBudgetEnd - tBudgetStart) `div` 1000000))
+      baseMeta modelLabel = StepMeta "utai" (Just modelLabel) LiveTier2Agent Nothing Nothing Nothing
   case mRes of
     Nothing -> do
       let errMsg = "Utai invocation exceeded the packet run_budget of " <> T.pack (show budgetSec) <> "s"
+      Router.appendTurnTrace tracePath Router.TurnTraceEntry
+        { Router.tteTurnIdx          = 1
+        , Router.tteGateway          = "budget"
+        , Router.tteModelId          = "timeout"
+        , Router.tteTurnMs           = budgetWallMs
+        , Router.ttePromptTokens     = 0
+        , Router.tteCompletionTokens = 0
+        , Router.tteFinishReason     = "timeout"
+        , Router.tteToolCalls        = []
+        , Router.tteFilesMutated     = []
+        }
       logEvent dbPath tId "UTAI_TIMEOUT" errMsg
       pure (Left (errMsg, baseMeta "timeout"))
     Just (Left (err, modelLabel)) -> do

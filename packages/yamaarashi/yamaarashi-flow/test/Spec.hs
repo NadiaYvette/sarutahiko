@@ -62,6 +62,10 @@ tests = testGroup "Yamaarashi Flow Scheduler"
   , testProperty "Router airgap packet excludes logs_for_training models" prop_router_airgap_exclusion
   , testProperty "Router UCB scorer ranks high-pass above failing while exploring T=0" prop_router_ucb_scoring
   , testProperty "Telemetry distinguishes 100% attempt share from 0% completion rate" prop_telemetry_attempt_vs_completion
+  , testProperty "Router systems-typed quality floor keeps cogito:3b behind >=0.50 models" prop_router_quality_floor
+  , testProperty "Router catalog-import clears stale http_unavailable_401 on fresh PASS_TOOL" prop_router_clears_stale_401
+  , testProperty "Telemetry timeout/error row preserves wall_ms > 0" prop_telemetry_timeout_wall_ms
+  , testProperty "Trace classifier distinguishes turn1_http_stall from mcp_tool_friction" prop_trace_classifier
   ]
 
 -- | 3-step pipeline: nodeA -> nodeB -> nodeC
@@ -802,6 +806,63 @@ prop_telemetry_attempt_vs_completion = property $ do
   tsPacketsCompleted s === 0
   tsAttemptSharePct s === 100.0
   tsCompletionRatePct s === 0.0
+
+prop_router_quality_floor :: Property
+prop_router_quality_floor = withTests 1 $ property $ do
+  evalIO $ withTempRouterDb $ \dbPath -> do
+    let catJson = BSL.fromStrict $ TE.encodeUtf8 $ T.unlines
+          [ "{\"schema_version\":\"0.1.0\",\"results\":["
+          , "  {\"gateway\":\"ollama\",\"model_id\":\"cogito:3b\",\"throttle_domain\":\"ollama:local\",\"context_length\":32000,\"is_free\":true,\"logs_for_training\":false,\"status\":\"PASS_TOOL\",\"latency_ms\":50,\"niche_priors\":{\"systems-typed\":0.35,\"tooling-plumbing\":0.40,\"docs-triage\":0.45}},"
+          , "  {\"gateway\":\"kilo\",\"model_id\":\"kilo/strong:free\",\"throttle_domain\":\"kilo:ip-anon\",\"context_length\":1000000,\"is_free\":true,\"logs_for_training\":true,\"status\":\"PASS_TOOL\",\"latency_ms\":1500,\"niche_priors\":{\"systems-typed\":0.70,\"tooling-plumbing\":0.70,\"docs-triage\":0.70}}"
+          , "]}"
+          ]
+    _ <- Router.importCatalogBytes dbPath catJson
+    cands <- Router.selectCandidates dbPath Router.NicheSystemsTyped False False
+    let ids = map (Router.ccModelId . Router.scCandidate) cands
+    case ids of
+      ("kilo/strong:free" : _) -> pure ()
+      other -> error ("Expected kilo/strong:free ahead of cogito:3b, got: " ++ show other)
+
+prop_router_clears_stale_401 :: Property
+prop_router_clears_stale_401 = withTests 1 $ property $ do
+  evalIO $ withTempRouterDb $ \dbPath -> do
+    _ <- Router.importCatalogBytes dbPath sampleCatalogJson
+    Router.recordThrottleEvent dbPath (Router.Level2ModelPool "openrouter" "or/modelA:free") 86400 True "http_unavailable_401"
+    candsBefore <- Router.selectCandidates dbPath Router.NicheSystemsTyped False False
+    when ("or/modelA:free" `elem` map (Router.ccModelId . Router.scCandidate) candsBefore) $
+      error "Expected or/modelA:free to be quarantined before fresh PASS_TOOL import"
+    _ <- Router.importCatalogBytes dbPath sampleCatalogJson
+    candsAfter <- Router.selectCandidates dbPath Router.NicheSystemsTyped False False
+    unless ("or/modelA:free" `elem` map (Router.ccModelId . Router.scCandidate) candsAfter) $
+      error "Expected fresh PASS_TOOL import to clear stale http_unavailable_401 quarantine"
+
+prop_telemetry_timeout_wall_ms :: Property
+prop_telemetry_timeout_wall_ms = withTests 1 $ property $ do
+  evalIO $ withTempRouterDb $ \dbPath -> do
+    initTaskLedger dbPath
+    let row = ExecutorTelemetryRow
+          { etPacketId = "PKT-TMO", etArcId = "ARC-1", etRepoDir = "/tmp", etAttempt = 1
+          , etRequestedExecutor = "utai", etActualExecutor = "utai"
+          , etProviderModel = Just "kilo/m", etExecutionOrigin = LiveTier2Agent
+          , etOutcome = OutcomeRateLimited, etFallbackReason = Just "level2_timeout:m"
+          , etDiffLinesAuthored = 0, etRepairCycles = 0, etWallMs = 180012
+          , etTokensIn = Nothing, etTokensOut = Nothing
+          }
+    recordExecutorTelemetry dbPath row
+    rows <- readExecutorTelemetry dbPath Nothing Nothing Nothing
+    case rows of
+      [r] -> unless (etWallMs r > 0) $ error ("Expected wall_ms > 0, got: " ++ show (etWallMs r))
+      _   -> error ("Expected 1 telemetry row, got: " ++ show (length rows))
+
+prop_trace_classifier :: Property
+prop_trace_classifier = property $ do
+  let stallEntry = Router.TurnTraceEntry 1 "kilo" "m" 180000 0 0 "timeout" [] []
+      frictionEntry = Router.TurnTraceEntry 1 "kilo" "m" 5000 100 50 "completed"
+        [ Router.TurnToolCall "bogus_tool" False (Just "unknown_tool")
+        , Router.TurnToolCall "read_file" False (Just "invalid_args")
+        ] []
+  Router.classifyTraceEntries [stallEntry] === "turn1_http_stall"
+  Router.classifyTraceEntries [frictionEntry] === "mcp_tool_friction"
 
 
 

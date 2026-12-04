@@ -47,6 +47,17 @@ module Yamaarashi.Flow.Router
     -- * Pool Status CLI Rendering
   , renderPoolStatusText
   , renderPoolStatusJson
+
+    -- * Per-Turn JSONL Tracing & Diagnosis
+  , TurnToolCall (..)
+  , TurnTraceEntry (..)
+  , TraceSummary (..)
+  , traceFilePath
+  , appendTurnTrace
+  , classifyTraceEntries
+  , summarizeTraceFile
+  , renderTraceSummaryText
+  , renderTraceSummaryJson
   ) where
 
 import Control.Exception (SomeException, bracket, try)
@@ -55,7 +66,7 @@ import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as BSL
 import Data.Int (Int64)
-import Data.List (sortBy)
+import Data.List (partition, sortBy)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Ord (Down (..), comparing)
@@ -65,8 +76,10 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import qualified Database.SQLite3 as SQLite
-import System.Directory (doesFileExist, findExecutable)
+import System.Directory (createDirectoryIfMissing, doesFileExist, findExecutable)
 import System.Exit (ExitCode (..))
+import System.FilePath (takeDirectory, (</>))
+import System.IO (IOMode (..), hFlush, withFile)
 import System.Process.Typed (proc, readProcess)
 
 -- | Task skill niche for prior-smoothed UCB routing.
@@ -302,6 +315,14 @@ importCatalogBytes dbPath bs =
       | prStatus r `elem` ["QUARANTINE_UNAVAILABLE", "FAIL_EMPTY_200", "QUARANTINE_CREDITS"] = do
           let (sk, key) = scopePair (Level2ModelPool (prGateway r) (prModelId r))
           upsertLeaseDb db sk key 0 (nowS + 86400) 1 ("probe:" <> prStatus r)
+      | prStatus r == "PASS_TOOL" = do
+          let (sk, key) = scopePair (Level2ModelPool (prGateway r) (prModelId r))
+          stmt <- SQLite.prepare db
+            "DELETE FROM throttle_leases WHERE scope_kind = ? AND scope_key = ?\
+            \ AND (last_reason = 'http_unavailable_401' OR last_reason LIKE 'probe:%');"
+          SQLite.bind stmt [SQLite.SQLText sk, SQLite.SQLText key]
+          _ <- SQLite.step stmt
+          SQLite.finalize stmt
       | otherwise = pure ()
 
 -- | Invoke @utai-probe -format json@ and import its output into @model_catalog@.
@@ -573,7 +594,12 @@ selectCandidates dbPath niche allowMetered isAirgap = do
           in ScoredCandidate c sc att
         | c <- pool
         ]
-  pure $ sortBy (comparing (Down . scScore) <> comparing (ccModelId . scCandidate)) scored
+      cmpScored = comparing (Down . scScore) <> comparing (ccModelId . scCandidate)
+  pure $ case niche of
+    NicheSystemsTyped ->
+      let (primary, fallback) = partition (\s -> ccPriorSystems (scCandidate s) >= 0.50) scored
+      in sortBy cmpScored primary ++ sortBy cmpScored fallback
+    _ -> sortBy cmpScored scored
 
 -- | Render @pool-status@ as human-readable text.
 renderPoolStatusText :: FilePath -> TaskNiche -> IO Text
@@ -639,3 +665,154 @@ renderPoolStatusJson dbPath niche = do
             ]
         ]
   pure $ TE.decodeUtf8 (BSL.toStrict (Aeson.encode payload))
+
+-- | Per-tool-call diagnostic record in a turn trace.
+data TurnToolCall = TurnToolCall
+  { ttcName      :: !Text
+  , ttcOk        :: !Bool
+  , ttcErrorKind :: !(Maybe Text)
+  } deriving stock (Eq, Show)
+
+instance Aeson.ToJSON TurnToolCall where
+  toJSON tc = Aeson.object
+    [ "name"       .= ttcName tc
+    , "ok"         .= ttcOk tc
+    , "error_kind" .= ttcErrorKind tc
+    ]
+
+instance Aeson.FromJSON TurnToolCall where
+  parseJSON = Aeson.withObject "TurnToolCall" $ \v ->
+    TurnToolCall
+      <$> v .: "name"
+      <*> v .: "ok"
+      <*> v .:? "error_kind"
+
+-- | Single flushed JSONL turn trace entry.
+data TurnTraceEntry = TurnTraceEntry
+  { tteTurnIdx          :: !Int
+  , tteGateway          :: !Text
+  , tteModelId          :: !Text
+  , tteTurnMs           :: !Int64
+  , ttePromptTokens     :: !Int
+  , tteCompletionTokens :: !Int
+  , tteFinishReason     :: !Text
+  , tteToolCalls        :: ![TurnToolCall]
+  , tteFilesMutated     :: ![Text]
+  } deriving stock (Eq, Show)
+
+instance Aeson.ToJSON TurnTraceEntry where
+  toJSON e = Aeson.object
+    [ "turn_idx"          .= tteTurnIdx e
+    , "gateway"           .= tteGateway e
+    , "model_id"          .= tteModelId e
+    , "turn_ms"           .= tteTurnMs e
+    , "prompt_tokens"     .= ttePromptTokens e
+    , "completion_tokens" .= tteCompletionTokens e
+    , "finish_reason"     .= tteFinishReason e
+    , "tool_calls"        .= tteToolCalls e
+    , "files_mutated"     .= tteFilesMutated e
+    ]
+
+instance Aeson.FromJSON TurnTraceEntry where
+  parseJSON = Aeson.withObject "TurnTraceEntry" $ \v ->
+    TurnTraceEntry
+      <$> v .: "turn_idx"
+      <*> v .: "gateway"
+      <*> v .: "model_id"
+      <*> v .: "turn_ms"
+      <*> (fromMaybe 0 <$> v .:? "prompt_tokens")
+      <*> (fromMaybe 0 <$> v .:? "completion_tokens")
+      <*> v .: "finish_reason"
+      <*> (fromMaybe [] <$> v .:? "tool_calls")
+      <*> (fromMaybe [] <$> v .:? "files_mutated")
+
+data TraceSummary = TraceSummary
+  { trsTurnCount          :: !Int
+  , trsTotalPromptTokens  :: !Int
+  , trsTotalCompTokens    :: !Int
+  , trsToolCallErrorRate  :: !Double
+  , trsUnknownToolNames   :: ![Text]
+  , trsTurnsToFirstEdit   :: !(Maybe Int)
+  , trsClassification     :: !Text
+  } deriving stock (Eq, Show)
+
+instance Aeson.ToJSON TraceSummary where
+  toJSON s = Aeson.object
+    [ "turn_count"           .= trsTurnCount s
+    , "total_prompt_tokens"  .= trsTotalPromptTokens s
+    , "total_completion_tokens" .= trsTotalCompTokens s
+    , "tool_call_error_rate" .= trsToolCallErrorRate s
+    , "unknown_tool_names"   .= trsUnknownToolNames s
+    , "turns_to_first_edit"  .= trsTurnsToFirstEdit s
+    , "classification"       .= trsClassification s
+    ]
+
+traceFilePath :: FilePath -> Text -> Int -> FilePath
+traceFilePath repoDir pktId att =
+  repoDir </> ".yamaarashi" </> "traces" </> (T.unpack pktId ++ "-att" ++ show att ++ ".jsonl")
+
+appendTurnTrace :: FilePath -> TurnTraceEntry -> IO ()
+appendTurnTrace path entry = do
+  createDirectoryIfMissing True (takeDirectory path)
+  withFile path AppendMode $ \h -> do
+    BSL.hPut h (Aeson.encode entry <> "\n")
+    hFlush h
+
+classifyTraceEntries :: [TurnTraceEntry] -> Text
+classifyTraceEntries [] = "turn1_http_stall"
+classifyTraceEntries entries =
+  let allTools = concatMap tteToolCalls entries
+      badTools = filter (not . ttcOk) allTools
+      hasFriction = any (\tc -> ttcErrorKind tc `elem` [Just "unknown_tool", Just "invalid_args"]) badTools
+      lastFin = tteFinishReason (last entries)
+      anyMutated = any (not . null . tteFilesMutated) entries
+  in if hasFriction && (length badTools * 2 >= max 1 (length allTools))
+       then "mcp_tool_friction"
+       else if length entries == 1 && lastFin `elem` ["timeout", "http_error", "rate_limited"] && not anyMutated
+         then "turn1_http_stall"
+         else if lastFin == "timeout" && anyMutated
+           then "timeout_mid_edit"
+           else if lastFin == "completed"
+             then "completed"
+             else "compile_nonconvergence"
+
+summarizeTraceFile :: FilePath -> IO (Either Text TraceSummary)
+summarizeTraceFile path = do
+  ex <- doesFileExist path
+  if not ex
+    then pure (Left ("Trace file not found: " <> T.pack path))
+    else do
+      raw <- BSL.readFile path
+      let ls = filter (not . BSL.null) (BSL.split 10 raw)
+          entries = [ e | Right e <- map Aeson.eitherDecode ls ]
+          allTools = concatMap tteToolCalls entries
+          totalTools = length allTools
+          errTools = filter (not . ttcOk) allTools
+          errRate = if totalTools == 0 then 0.0 else fromIntegral (length errTools) / fromIntegral totalTools
+          unkNames = [ ttcName tc | tc <- errTools, ttcErrorKind tc == Just "unknown_tool" ]
+          firstEdit = case [ tteTurnIdx e | e <- entries, not (null (tteFilesMutated e)) ] of
+            (i:_) -> Just i
+            []    -> Nothing
+      pure $ Right TraceSummary
+        { trsTurnCount         = length entries
+        , trsTotalPromptTokens = sum (map ttePromptTokens entries)
+        , trsTotalCompTokens   = sum (map tteCompletionTokens entries)
+        , trsToolCallErrorRate = errRate
+        , trsUnknownToolNames  = unkNames
+        , trsTurnsToFirstEdit  = firstEdit
+        , trsClassification    = classifyTraceEntries entries
+        }
+
+renderTraceSummaryText :: TraceSummary -> Text
+renderTraceSummaryText s = T.unlines
+  [ "=== Yamaarashi Utai Trace Summary ==="
+  , "  Classification      : " <> trsClassification s
+  , "  Turns               : " <> T.pack (show (trsTurnCount s))
+  , "  Tokens (in / out)   : " <> T.pack (show (trsTotalPromptTokens s)) <> " / " <> T.pack (show (trsTotalCompTokens s))
+  , "  Tool Call Error Rate: " <> T.pack (show (trsToolCallErrorRate s))
+  , "  Turns to First Edit : " <> maybe "none" (T.pack . show) (trsTurnsToFirstEdit s)
+  , "  Unknown Tools       : " <> if null (trsUnknownToolNames s) then "(none)" else T.intercalate ", " (trsUnknownToolNames s)
+  ]
+
+renderTraceSummaryJson :: TraceSummary -> Text
+renderTraceSummaryJson = TE.decodeUtf8 . BSL.toStrict . Aeson.encode

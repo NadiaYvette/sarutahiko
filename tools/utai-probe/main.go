@@ -120,6 +120,7 @@ type Config struct {
 	MinContext      int
 	MaxPerGateway   int
 	Timeout         time.Duration
+	OllamaTimeout   time.Duration
 	OpenRouterPace  time.Duration
 	DefaultPace     time.Duration
 	Format          string
@@ -131,7 +132,8 @@ var (
 	reHighPrior   = regexp.MustCompile(`(?i)(nemotron-3-ultra|deepseek-v[34]|deepseek-r1|glm-5|minimax-m[23]|qwen3\.[5-9]|qwen-?3-coder|codestral|particle-1|claude|gemini-3|gemini-4|gpt-5)`)
 	reMedPrior    = regexp.MustCompile(`(?i)(nemotron-3\.5|nemotron-3-super|nemotron3|ernie-5|beam-free|gemma-4-31b|gemma-4-26b|qwen2\.5-coder|mistral-large|llama-4|devstral)`)
 	reSmallPrior  = regexp.MustCompile(`(?i)(nano|mini|lite|3b|4b|7b|8b|9b|12b|14b|flash-lite)`)
-	reMetaRouter  = regexp.MustCompile(`(?i)(^auto$|^auto/|/auto$|^openrouter/free$|^kilo-auto/|^smart$|^router/)`)
+	// reMetaRouter  = regexp.MustCompile(`(?i)(^auto$|^auto/|/auto$|^openrouter/free$|^kilo-auto/|^smart$|^router/)`)
+	reMetaRouter = regexp.MustCompile(`(?i)(^auto$|^auto/|/auto$|/auto-|^openrouter/free$|^openrouter/pareto-|^kilo-auto/|^smart$|^router/|/switchyard$)`)
 	reTrainingLog = regexp.MustCompile(`(?i)(^nvidia/|:free$)`)
 )
 
@@ -227,6 +229,7 @@ func parseFlags() Config {
 	flag.IntVar(&cfg.MinContext, "min-context", 64000, "Minimum context window (tokens) required to admit a model (0 disables)")
 	flag.IntVar(&cfg.MaxPerGateway, "max-probes-per-gateway", 10, "Maximum top-prior candidates to live-probe per gateway (0 = unlimited)")
 	flag.DurationVar(&cfg.Timeout, "timeout", 15*time.Second, "Per-probe HTTP timeout")
+	flag.DurationVar(&cfg.OllamaTimeout, "ollama-timeout", 90*time.Second, "Per-probe HTTP timeout for local Ollama models")
 	flag.DurationVar(&cfg.OpenRouterPace, "openrouter-pace", 3500*time.Millisecond, "Minimum delay between OpenRouter probe calls (avoids 20 RPM cap)")
 	flag.DurationVar(&cfg.DefaultPace, "default-pace", 500*time.Millisecond, "Minimum delay between probe calls on non-OpenRouter gateways")
 	flag.StringVar(&cfg.Format, "format", "table", "Output format: table, json, or dhall")
@@ -329,7 +332,11 @@ func runGateway(cfg Config, spec GatewaySpec) (GatewaySummary, []ProbeResult) {
 		Gateway: spec.Name,
 		BaseURL: spec.BaseURL,
 	}
-	client := makeHTTPClient(cfg.Timeout, spec.DirectNoPrx)
+	tmo := cfg.Timeout
+	if spec.Kind == "ollama" && cfg.OllamaTimeout > 0 {
+		tmo = cfg.OllamaTimeout
+	}
+	client := makeHTTPClient(tmo, spec.DirectNoPrx)
 
 	if cfg.Verbose {
 		fmt.Fprintf(os.Stderr, "[%s] surveying catalog at %s ...\n", spec.Name, spec.BaseURL)
@@ -584,6 +591,13 @@ func filterCatalog(cfg Config, spec GatewaySpec, models []CatalogModel) []Catalo
 			strings.Contains(low, "flux") || strings.Contains(low, "moderation") {
 			continue
 		}
+		if strings.Contains(low, "embed") || strings.Contains(low, "whisper") ||
+		   strings.Contains(low, "tts") || strings.Contains(low, "dall-e") ||
+		   strings.Contains(low, "flux") || strings.Contains(low, "moderation") ||
+		   strings.Contains(low, "bge-") || strings.Contains(low, "minilm") ||
+		   strings.Contains(low, "veo") || strings.Contains(low, "seedance") {
+			continue
+		}
 		admitted = append(admitted, m)
 	}
 	return admitted
@@ -796,9 +810,17 @@ func classifyHTTPError(res *ProbeResult, spec GatewaySpec, code int, hdr http.He
 	low := strings.ToLower(body)
 	switch code {
 	case 402:
-		res.Status = StatusQuarantineCred
-		res.ThrottleScope = "gateway_account"
-		res.Detail = "HTTP 402 credits/budget exhausted: " + truncate(body, 110)
+		if strings.Contains(low, "paid model") ||
+			strings.Contains(low, "switch to a free") ||
+			strings.Contains(low, "never purchased credits") {
+			res.Status = StatusQuarantineGone
+			res.ThrottleScope = "model_pool"
+			res.Detail = fmt.Sprintf("HTTP %d unavailable/restricted: %s", code, truncate(body, 110))
+		} else {
+			res.Status = StatusQuarantineCred
+			res.ThrottleScope = "gateway_account"
+			res.Detail = "HTTP 402 credits/budget exhausted: " + truncate(body, 110)
+		}
 	case 401, 403, 404:
 		res.Status = StatusQuarantineGone
 		res.ThrottleScope = "model_pool"
@@ -927,37 +949,49 @@ func sortResults(res []ProbeResult) {
 	})
 }
 
-// buildRecommendedChain interleaves PASS_TOOL winners across distinct throttle domains
-// so the fallback chain spans multiple gateways before repeating a domain.
+// buildRecommendedChain partitions PASS_TOOL winners into primary (systems-typed >= 0.50)
+// and fallback (< 0.50), interleaving domains within primary first and appending
+// fallback at the very end.
 func buildRecommendedChain(res []ProbeResult) []string {
-	byDomain := make(map[string][]ProbeResult)
-	var domains []string
+	interleave := func(items []ProbeResult) []string {
+		byDomain := make(map[string][]ProbeResult)
+		var domains []string
+		for _, r := range items {
+			if _, seen := byDomain[r.ThrottleDomain]; !seen {
+				domains = append(domains, r.ThrottleDomain)
+			}
+			byDomain[r.ThrottleDomain] = append(byDomain[r.ThrottleDomain], r)
+		}
+		sort.Strings(domains)
+		var out []string
+		for round := 0; ; round++ {
+			added := false
+			for _, d := range domains {
+				list := byDomain[d]
+				if round < len(list) {
+					out = append(out, fmt.Sprintf("%s:%s", list[round].Gateway, list[round].ModelID))
+					added = true
+				}
+			}
+			if !added {
+				break
+			}
+		}
+		return out
+	}
+
+	var primary, fallback []ProbeResult
 	for _, r := range res {
 		if r.Status != StatusPassTool {
 			continue
 		}
-		if _, seen := byDomain[r.ThrottleDomain]; !seen {
-			domains = append(domains, r.ThrottleDomain)
-		}
-		byDomain[r.ThrottleDomain] = append(byDomain[r.ThrottleDomain], r)
-	}
-	sort.Strings(domains)
-
-	var chain []string
-	for round := 0; ; round++ {
-		added := false
-		for _, d := range domains {
-			list := byDomain[d]
-			if round < len(list) {
-				chain = append(chain, fmt.Sprintf("%s:%s", list[round].Gateway, list[round].ModelID))
-				added = true
-			}
-		}
-		if !added {
-			break
+		if r.NichePriors["systems-typed"] >= 0.50 {
+			primary = append(primary, r)
+		} else {
+			fallback = append(fallback, r)
 		}
 	}
-	return chain
+	return append(interleave(primary), interleave(fallback)...)
 }
 
 func renderTable(rep ProbeReport) string {
