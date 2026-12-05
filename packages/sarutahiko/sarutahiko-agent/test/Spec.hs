@@ -54,7 +54,12 @@ import Gargamelle.Sheaf.LatticeCohomology
   )
 import qualified Data.List.NonEmpty as NE
 import qualified Gargamelle.Category.CSet as CSet
+import qualified Gargamelle.Category.Equipment as Eqp
+import qualified Gargamelle.Category.Poly as Poly
 import qualified Gargamelle.Core.Institution.Grothendieck as Groth
+import qualified Gargamelle.Logic.Coherent as Coh
+import qualified Gargamelle.Sheaf.LatticeCohomology as LC
+import Sarutahiko.Controller.TacticFrame
 import Sarutahiko.Controller.TheoryDriver
   ( DeductiveSynthesisOutcome (..)
   , LiquidSymbolicStep (..)
@@ -145,6 +150,7 @@ tests = testGroup "Sarutahiko Agent Core Test Suite"
       , testProperty "8. Unsynthesizable vertex returns SynthesisBlocked without unresolvable_stalk_" prop_honestSynthesisBlocked
       , testProperty "9. Equipment narrowing produces VirtualSquares and transports vertex contracts" prop_equipmentNarrowingAndTransport
       , testProperty "10. Grothendieck comorphism edge escalates missing FFI symbol as HeterogeneousH1" prop_heterogeneousH1Escalation
+      , testProperty "11. TacticFrame enforces admissibility, 1-turn macros, TermSketch holes, and MCP manifest" prop_tacticFrameAndMcpManifest
       ]
   , testGroup "Sarutahiko.Orchestrator.CoEvolutionLoop"
       [ testProperty "1. stepCoEvolutionMachine transitions through Wake -> Sheaf -> Completed" prop_coevolution_transitions
@@ -665,6 +671,59 @@ prop_heterogeneousH1Escalation = property $ do
   case outcome of
     HeterogeneousH1 obs -> Groth.hoEdgeId (NE.head obs) === "e_ffi"
     _                   -> failure
+
+prop_tacticFrameAndMcpManifest :: Property
+prop_tacticFrameAndMcpManifest = property $ do
+  let st0 = initTheoryState (LiquidCellularSheaf Map.empty Map.empty) Map.empty
+      v1 = mkTestVertex "v1"
+      dummySq = Coh.CoherentSequent "s" [] Coh.CFTop Coh.CFTop
+      h1Conflict = LC.H1QualifierConflict "e1" "v1" "v2" (QualifierConj Set.empty) (QualifierConj Set.empty) Set.empty (LC.ArchitecturalContradiction [PFalse])
+      hetObs = Groth.HeterogeneousObstruction "e_ffi" Groth.InstLiquid Groth.InstEmpiricalContract ("missing" NE.:| []) Eqp.AdroitEmpirical
+      posH1  = PosH1Conflict (h1Conflict NE.:| [])
+      posHet = PosHeterogeneousH1 (hetObs NE.:| [])
+
+  -- 1. State-dependent admissibility
+  case Poly.dlBackward tacticFrameLens (st0, Nothing) (TacResolveH1ByAxiom "cp" "v1" "ax" PTrue) of
+    Left (Poly.InadmissibleDirection _) -> pure ()
+    _ -> failure
+
+  case Poly.dlBackward tacticFrameLens (st0, Just (EscalateH1ToLLM (h1Conflict NE.:| []))) (TacRepairEmpiricalSymbol "cp" "v1" dummySq) of
+    Left (Poly.InadmissibleDirection _) -> pure ()
+    _ -> failure
+
+  -- 2. 1-turn macro + backtrack
+  rDecl <- evalIO $ applyTheoryCommands Z3Hyperdoctrine st0 [DeclareVertexStalk v1]
+  case rDecl of
+    Left _ -> failure
+    Right st1 -> do
+      let ax = PRel Gt (PVar "v") (PIntLit 0)
+      stepRes <- evalIO $ executeTacticStep Z3Hyperdoctrine st1 Nothing (TacStrengthenWithRollbackGuard "cp1" "v1" "ax1" ax)
+      case stepRes of
+        Left _ -> failure
+        Right sr1 -> do
+          Map.lookup "v1" (tsVertexAxioms (tsrState sr1)) === Just (Map.singleton "ax1" ax)
+          backRes <- evalIO $ executeTacticStep Z3Hyperdoctrine (tsrState sr1) Nothing (TacBacktrack "cp1")
+          case backRes of
+            Left _ -> failure
+            Right sr2 -> Map.lookup "v1" (tsVertexAxioms (tsrState sr2)) === Just Map.empty
+
+  -- 3. TermSketch hole elaboration
+  let h1 = SketchHole "h1" SortInt PTrue
+      h2 = SketchHole "h2" SortInt PTrue
+      sk = SketchApp "add" [SketchHoleNode h1, SketchHoleNode h2]
+  elaborateTermSketch (Map.fromList [("h1", TVar "x"), ("h2", TIntLit 1)]) sk
+    === Right (TApp (TVar "add") [TVar "x", TIntLit 1])
+  elaborateTermSketch (Map.singleton "h1" (TVar "x")) sk
+    === Left ("h2" NE.:| [])
+
+  -- 4. Position-scoped MCP manifest
+  let mHet = renderMcpToolManifest posHet
+      mH1  = renderMcpToolManifest posH1
+  assert ("repair_empirical_symbol" `T.isInfixOf` mHet)
+  assert ("inspect_cset" `T.isInfixOf` mHet)
+  assert (not ("resolve_h1_by_axiom" `T.isInfixOf` mHet))
+  assert ("resolve_h1_by_axiom" `T.isInfixOf` mH1)
+  assert (not ("repair_empirical_symbol" `T.isInfixOf` mH1))
 
 
 --------------------------------------------------------------------------------

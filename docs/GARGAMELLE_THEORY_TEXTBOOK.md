@@ -858,3 +858,232 @@ refinements and C/Cabal link invariants!
      **forward** from `I_Liquid` to `I_EmpiricalContract`; the extracted
      empirical symbol view ($\beta$) comes **backward** from
      `I_EmpiricalContract` to `I_Liquid` to validate the Haskell vertex.
+
+---
+
+## Chapter 4: Polynomial Functors ($\mathbf{Poly}$), Dependent Lenses, and Overcomplete Tactic Frames
+
+Chapters 1–3 assembled a complete, multi-language formal kernel: partial
+commands with restriction guards (Ch. 1), a virtual equipment of $Q$-weighted
+$(M, N, K, R)$ spans (Ch. 2), and Grothendieck institutions backed by
+$C$-set databases and coherent logic (Ch. 3).
+
+Now we face the **agent-interface problem** that motivated this entire arc:
+- Expose too *narrow* a repertoire (the original 5 monotone commands of
+  `TheoryDriver.hs`), and a Tier-2 model gets trapped inside a small
+  algebraic subspace or needs 40 micro-steps to express a routine refactor
+  (exceeding `maxTurns = 16`).
+- Expose a *giant flat* MCP tool list with 50 always-on tools, and prompt
+  bloat + ambiguous schemas cause Turn-1 timeouts and tool-selection thrashing.
+
+Category theory's exact cure—developed by David Spivak, Nelson Niu, and
+David Jaz Myers at the Topos Institute—is the category **$\mathbf{Poly}$**
+of **polynomial functors and dependent lenses**, paired with the design
+discipline of **overcomplete tactic frames**.
+
+---
+
+### 4.1 From Haskell ADTs to Interactive Interfaces: Positions and Directions
+
+Every Haskell programmer already knows polynomial functors under a
+different name: **algebraic data types (ADTs)**. Consider a simple tree
+type parameterized by a hole type `y`:
+
+```haskell
+data TreeF y
+  = Leaf Int          -- Int choices, 0 recursive slots  -> Int * y^0
+  | Unary Bool y      -- Bool choices, 1 recursive slot -> Bool * y^1
+  | Branch y y        -- 1 choice, 2 recursive slots    -> 1 * y^2
+```
+
+Written algebraically as a functor $p : \mathbf{Set} \to \mathbf{Set}$,
+this is literally a sum of powers of $y$:
+$$p(y) \;=\; \sum_{i \in p(1)} y^{p[i]}$$
+- **$p(1)$ is the set of *positions*** (all constructor tags together with
+  their non-recursive payload data—what you get when you plug the 1-element
+  set `()` into `y`).
+- **For each position $i \in p(1)$, $p[i]$ is the set of *directions* at $i$**
+  (the exact set of slots/fields available inside constructor $i$: `0` slots
+  at `Leaf`, `1` slot at `Unary`, `2` slots at `Branch`).
+
+#### The Dynamic Shift (Spivak & Niu): Polynomials as State-Dependent Protocols
+
+Now reinterpret that exact same formula as an **interactive interface**
+between a formal engine (`TheoryDriver`) and an external agent (`utai` or
+a human):
+- **Positions $p(1)$ = Observable Situations (Outputs / Screens):**
+  The distinct, witness-carrying states the driver can show to the agent
+  right now (e.g., `PosReady`, `PosH1Conflict`, `PosHeterogeneousH1`,
+  `PosSynthesisBlocked`, `PosCommandRejected`).
+- **Directions $p[i]$ = Legal Moves in Situation $i$ (Inputs / Buttons):**
+  The exact menu of commands that *make sense* when the driver is showing
+  position $i$.
+
+Compare two extremes in $\mathbf{Poly}$:
+
+| Interface Shape | Formula in $\mathbf{Poly}$ | Engineering Meaning |
+| :--- | :--- | :--- |
+| **Flat static MCP tool list** (Monomial) | $O \cdot y^I$ | Every one of the $I$ tools is advertised in every state $O$, even when nonsensical |
+| **State-dependent MCP protocol** (General polynomial) | $\sum_{i \in O} y^{I_i}$ | Each observable obstruction $i$ advertises *only* the tailored legal directions $I_i$ |
+| **Closed state machine** (Internal state $S$) | $S \cdot y^S$ | Position = current state $s \in S$; Direction = next state $s' \in S$ |
+
+Look at what happens in `gargamelle` when `TheoryDriver` uses a genuine
+polynomial interface instead of a monomial:
+- At `PosHeterogeneousH1` (missing C symbol in `runtime/kk_runtime.c`),
+  $p[i]$ exposes `inspect_cset`, `repair_empirical_symbol`,
+  `assert_empirical_sentence`, and `backtrack`—while hiding irrelevant
+  `Liquid` quantifier commands.
+- At `PosSynthesisBlocked` (set-cover extraction stalled on vertex `v`),
+  $p[i]$ exposes `propose_term_sketch`, `add_qualifier`,
+  `inject_boundary_witness`, `increase_fuel`, and `retract_axiom`.
+
+This shrinks Turn-1 prompt size *and* eliminates impossible tool calls
+structurally.
+
+---
+
+### 4.2 Dependent Lenses: Morphisms in $\mathbf{Poly}$
+
+How do we connect a tiny, trusted internal kernel interface $p$ to a rich,
+agent-friendly MCP interface $q$? By a **morphism in $\mathbf{Poly}$**,
+called a **dependent lens** $\phi = (\phi_1, \phi^\#) : p \to q$:
+
+1. **Forward map on positions ($\phi_1 : p(1) \to q(1)$):**
+   Takes an internal kernel position $i \in p(1)$ and projects/formats it
+   into an external observation $\phi_1(i) \in q(1)$ shown to the agent.
+2. **Backward map on directions ($\phi^\#_i : q[\phi_1(i)] \to p[i]$):**
+   Given the internal position $i$ and *any* legal external move
+   $d \in q[\phi_1(i)]$ chosen by the agent in response to $\phi_1(i)$,
+   compiles $d$ **backward** into a legal internal kernel move
+   $\phi^\#_i(d) \in p[i]$.
+
+```text
+ Internal Kernel p                        External MCP Tactic Frame q
+   +-----------------------+                +---------------------------------+
+   |  Position i in p(1)   | --- phi_1 ---> |  Observation phi_1(i) in q(1)   |
+   |  (full TheoryState)   |    (forward)   |  (DriverPosition + witnesses)   |
+   +-----------------------+                +---------------------------------+
+         ^                                             |
+         |                                             | Agent picks
+    phi#_i(d)  |  (backward: compile tactic                  | d in q[phi_1(i)]
+   in p[i]     |   into kernel commands)                     v
+   +-----------------------+                +---------------------------------+
+   |  Kernel step(s)       | <-- phi#_i --- |  Chosen TacticAction d          |
+   +-----------------------+                +---------------------------------+
+```
+
+#### Ordinary Haskell Lenses Are Just Monomials in $\mathbf{Poly}$
+
+If you have ever used `lens` in Haskell, a concrete lens
+`(get :: S -> A, set :: S -> B -> T)` is simply a morphism in $\mathbf{Poly}$
+between two monomials:
+$$S y^T \;\longrightarrow\; A y^B$$
+- Forward on positions: $\phi_1 = \mathrm{get} : S \to A$.
+- Backward on directions: $\phi^\#_s = \mathrm{set}(s, -) : B \to T$.
+
+Notice also the familiar contravariance! Just as companions/conjoints
+(Ch. 2) and schema migrations $\Delta_F$ (Ch. 3) push views forward and
+pull actions/models backward, composing two dependent lenses
+$p \xrightarrow{\phi} q \xrightarrow{\psi} r$ composes forward maps left-to-right
+and backward maps right-to-left:
+$$(\psi \circ \phi)_1(i) = \psi_1(\phi_1(i)) \qquad\text{and}\qquad (\psi \circ \phi)^\#_i(e) = \phi^\#_i\!\left(\psi^\#_{\phi_1(i)}(e)\right)$$
+
+#### Preview of Chapter 5: State Machines Are Lenses $S y^S \to p$
+
+A **coalgebra** (interactive state machine with internal state $S$ and
+external interface $p$) is literally a dependent lens $S y^S \to p$:
+- **Forward (`readout`):** $\mathrm{out} : S \to p(1)$ (show current position).
+- **Backward (`update`):** $\mathrm{upd}_s : p[\mathrm{out}(s)] \to S$ (apply
+  the chosen direction to advance state $s$).
+Chapter 5 uses this exact lens to turn the `yamaarashi` daemon into a
+persistent coalgebraic controller.
+
+---
+
+### 4.3 Overcomplete Tactic Frames vs. Minimal Bases
+
+Why should the external polynomial $q_{\text{MCP}}$ be *larger and more
+redundant* than the internal kernel polynomial $p_{\text{kernel}}$?
+
+In linear algebra and signal processing:
+- A **basis** is minimal and orthogonal: every vector has a unique
+  representation, with zero redundancy. Great for proving kernel theorems!
+- A **frame** is **overcomplete**: it intentionally includes overlapping,
+  redundant generators so that any target in the design space has a
+  **short, sparse, resilient** decomposition.
+
+Interactive theorem provers (Rocq, Lean, Agda) succeeded precisely because
+they separate a **tiny orthogonal kernel** from an **overcomplete tactic
+frame** (`refine`, `rewrite`, `lia`, `destruct`, `assert`, `exact`).
+`gargamelle` applies the exact same split via a dependent lens
+$\phi : p_{\text{kernel}}^* \to q_{\text{frame}}$:
+
+| Frame Family | Examples in `Sarutahiko.Controller.TacticFrame` | Role |
+| :--- | :--- | :--- |
+| **Read-Only Sensors** (Restriction idempotents) | `TacInspectStalk`, `TacInspectCSet`, `TacInspectObstructions` | Improve observational adequacy without mutating state |
+| **Atomic Kernel Moves** | `StrengthenStalkAxiom`, `RetractStalkAxiom`, `AddQualifier`, `ProposeDPORewriteLaw` | Full fine-grained reachability & partial-inverse backtracking |
+| **Direct Structural Bridges** | `TacProposeTermSketch` (`SynTerm` with typed `SketchHole`s) | Escape blind set-cover search: agent gives the AST spine, Z3/e-graph discharges only the holes |
+| **Compound 1-Turn Macros** | `TacStrengthenWithRollbackGuard`, `TacResolveH1ByAxiom`, `TacRepairEmpiricalSymbol` | Collapse common 3–5 turn idioms into 1 atomic turn |
+
+#### Geodesic Diameter $L_{\mathcal{R}}(\Delta)$ and Soundness by Compilation
+
+For any benchmark task diff $\Delta$, let $L_{\mathcal{R}}(\Delta)$ be the
+**geodesic diameter**—the length of the *shortest* valid sequence of moves
+in repertoire $\mathcal{R}$ reaching $\Delta$:
+- **Soundness Guarantee:** Because $\phi^\#_i : q_{\text{frame}}[\phi_1(i)] \to p_{\text{kernel}}^*[i]$
+  compiles every high-level tactic and macro down into a finite word of
+  restriction-checked kernel commands (Chapter 1), adding overlapping
+  tactics **cannot introduce unsoundness**—every synthesized artifact still
+  passes through the exact same kernel checks and `WitnessGrade` pomoid.
+- **Diameter Guarantee:** Adding compound macros and `TermSketch` bridges
+  monotonically shrinks $L_{\mathcal{R}}(\Delta)$ from $O(\text{AST size})$
+  down to $O(\text{hard proof obligations}) \le \text{maxTurns}$, bringing
+  real `frankenstein` tasks comfortably within a Tier-2 model's turn budget.
+
+---
+
+### 4.4 Everyday-Word Technical Glossary (Chapter 4 Additions)
+
+| Term | Mathematical Origin | Meaning in `gargamelle` / `sarutahiko` |
+| :--- | :--- | :--- |
+| **Position ($i \in p(1)$)** | Polynomial functors ($\mathbf{Poly}$) | An observable state/diagnosis presented by the driver (`DriverPosition`) carrying concrete obstruction witnesses. |
+| **Direction ($d \in p[i]$)** | Polynomial functors ($\mathbf{Poly}$) | A legal command or tactic admissible specifically at position $i$. |
+| **Dependent Lens ($\phi_1, \phi^\#$)** | Morphisms in $\mathbf{Poly}$ | Bidirectional interface adapter: translates positions forward ($\phi_1$) and compiles chosen tactics backward ($\phi^\#_i$). |
+| **Tactic Frame** | Hilbert-space frames / proof assistants | An intentionally overcomplete, overlapping set of agent-facing tactics that compile down to a small orthogonal trusted kernel. |
+| **Term Sketch (`TermSketch`)** | Program synthesis (Solar-Lezama) | A partial AST spine with typed `SketchHole`s allowing the agent to guide structure while Z3/e-graph discharges the holes. |
+| **Geodesic Diameter ($L_{\mathcal{R}}(\Delta)$)** | Metric geometry / agent control | Length of the shortest valid command sequence in repertoire $\mathcal{R}$ solving task $\Delta$ (must fit within `maxTurns`). |
+
+---
+
+### 4.5 Self-Check Exercises (With Worked Solutions)
+
+1. **Monomial vs. Polynomial MCP:** Why is a flat static MCP tool schema
+   represented by a monomial $O \cdot y^I$, and what happens when we move
+   to $\sum_{i \in O} y^{I_i}$?
+   - *Solution:* In $O \cdot y^I$, the exponent $I$ does not depend on the
+     position $i \in O$, so every tool is exposed in every state regardless
+     of relevance. In $\sum_{i \in O} y^{I_i}$, each position $i$ carries
+     its own tailored direction set $I_i$, shrinking prompt size and making
+     out-of-context tactics unrepresentable/inadmissible.
+2. **Tracing Dependent Lens Composition:** Suppose $\phi : p \to q$ wraps
+   kernel commands in high-level tactics, and $\psi : q \to r$ renders
+   tactics as JSON MCP calls. Trace what happens when a Tier-2 model sends
+   a JSON call $e \in r[\psi_1(\phi_1(i))]$.
+   - *Solution:* First $\psi^\#_{\phi_1(i)}(e)$ parses/decodes the JSON
+     into a typed `TacticAction` $d \in q[\phi_1(i)]$; then $\phi^\#_i(d)$
+     compiles $d$ into a sequence of kernel `TheoryCommand`s in $p[i]$.
+3. **Why `TermSketch` breaks confinement:** Suppose a vertex requires a
+   3-branch `case` expression whose inner branches are trivial for Z3, but
+   whose branching spine isn't reachable within e-graph saturation fuel `3`.
+   How does `TacProposeTermSketch` solve this without sacrificing soundness?
+   - *Solution:* The agent supplies the 3-branch spine with 3 typed
+     `SketchHole`s in 1 turn; the kernel verifies each hole's local
+     pre/post obligation via Z3/e-graph and assembles the verified `SynTerm`
+     only if every hole discharges cleanly.
+4. **Soundness of overcomplete frames:** Why can adding 10 overlapping
+   compound macros to `TacticAction` never weaken `WitnessGrade` or bypass
+   Chapter 1's restriction guards?
+   - *Solution:* Because the backward lens map $\phi^\#_i$ compiles every
+     macro strictly into kernel `TheoryCommand` words executed through
+     `applyTheoryCommands` and `Gargamelle.Category.Equipment`, where
+     restriction guards and `WitnessGrade` meet ($\min$) are enforced.

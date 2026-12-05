@@ -45,6 +45,7 @@ library
         Sarutahiko.Agent.Loop
         Sarutahiko.Agent.Tools
         Sarutahiko.Agent.Live
+        Sarutahiko.Controller.TacticFrame
         Sarutahiko.Controller.TheoryDriver
         Sarutahiko.Orchestrator.CoEvolutionLoop
     build-depends:
