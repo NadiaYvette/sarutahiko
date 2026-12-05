@@ -208,4 +208,330 @@ restrict f s = case f s of
       | **Retracting** | Belief revision / provers | Removing a previously asserted axiom ($P \land Q \leadsto P$). |
       | **Obstruction** ($H^1$ / `VertexObstruction`) | Algebraic topology | Concrete witness proving why local specs fail to glue or synthesize. |
       | **Galois Collision** | Concept analysis / Synquid | Two witness models needing different outputs yet indistinguishable under the current `QualifierBasis`. |
-      
+
+---
+
+## Chapter 2: Polycategories, Double Categories, and Proarrow Equipments
+
+Chapter 1 repaired a single-layer driver: partial commands obey restriction
+axioms, vertex state stays coherent, and failures emit honest witnesses. Yet
+one deeper architectural defect remains: in `TheoryDriver.hs`, **structural
+edits** (`TheoryCommand`) and **behavioral specifications**
+(`LiquidSymbolicStep`, e-graph rewrite laws, module interfaces) still live in
+disconnected silos.
+
+This chapter builds the two categorical engines that unify them—and connects
+`gargamelle` directly to `penelope`:
+1. **Polycategories** (and `penelope`'s $(m, n, k, r)$-ary extension) for
+   multi-input, multi-output, multi-exit, scoped composition.
+2. **Double Categories and Proarrow Equipments** for cleanly separating
+   *vertical edits* from *horizontal contracts*, linked by *verification
+   squares* (`OrganWitness`) and canonical transport (*companions* and
+   *conjoints*).
+
+---
+
+### 2.1 From Categories to Multicategories to Polycategories
+
+An ordinary category assumes every transformation has **one** input and **one**
+output. Real systems—threads, page-table mappings (`PTE : page`), compilers,
+and algebraic effects—rarely fit a $1 \to 1$ pipe without artificial tuple
+packing. Category theory generalizes the arity of arrows in two decisive steps:
+
+| Structure | Morphism Shape | Composition Rule ("Cut") | Systems Analogy |
+| :--- | :--- | :--- | :--- |
+| **Category** | $A \longrightarrow B$ ($1 \to 1$) | Chain output of $f$ into input of $g$ | Single-argument pure functions |
+| **Multicategory (Operad)** | $A_1, \dots, A_m \longrightarrow B$ ($m \to 1$) | Plug output of $f$ into one of $g$'s $m$ input slots | Curried / multi-argument functions, syntax trees |
+| **Polycategory** *(Szabo; Cockett & Seely)* | $A_1, \dots, A_m \longrightarrow B_1, \dots, B_n$ ($m \to n$) | Wire **exactly one** output of $f$ into **exactly one** input of $g$ | Sequent calculus, $M:N$ concurrency, multi-port dataflow |
+
+#### The Essential Difference Between Multicategories and Polycategories
+
+Why did Szabo (1975) and Cockett & Seely (1997) introduce **polycategories**
+instead of just using multicategories with tuple outputs?
+
+1. **No forced tensor product:** In a monoidal category you simulate $m \to n$
+   by boxing inputs into $A_1 \otimes \dots \otimes A_m$ and outputs into
+   $B_1 \otimes \dots \otimes B_n$. In a polycategory, the left-hand list
+   $(A_1, \dots, A_m)$ represents **simultaneous inputs** (conjunction / $\otimes$)
+   while the right-hand list $(B_1, \dots, B_n)$ represents **independent
+   outputs or continuations** (classically disjunction / linear *par* $\bindnasrepma$),
+   with **zero intermediate tuple allocation**.
+2. **The Single-Wire Cut Rule (Why Polycategories Stay Acyclic):**
+   Given $f : \Gamma_1 \to \Delta_1, X, \Delta_2$ and
+   $g : \Gamma_2, X, \Gamma_3 \to \Delta_3$, polycategorical composition
+   ("cut along $X$") produces:
+   $$g \circ_X f \;:\; \Gamma_2, \Gamma_1, \Gamma_3 \;\longrightarrow\; \Delta_1, \Delta_3, \Delta_2$$
+   Notice the critical restriction: **you may connect only ONE wire $X$ between
+   $f$ and $g$ at a time.** If you allowed wiring *two* outputs of $f$ into
+   *two* inputs of $g$ simultaneously, you could immediately tie feedback loops
+   (cycles) and break **cut elimination** (deterministic evaluation and
+   proof normalization). That single-wire rule is what separates a well-behaved
+   polycategory from an arbitrary cyclic wiring diagram (a *PROP* or *traced
+   monoidal category*).
+
+#### Tandem Exposition: `penelope`'s $(m, n, k, r)$-ary Polycategorical Effects
+
+`penelope` pushes the polycategorical core directly into practical functional
+programming and compiler IRs by factoring an effectful computation's interface
+into **four orthogonal port counts** $(m, n, k, r)$—all indexed in $O(1)$ over
+`polytropos` `Rep` structures with zero intermediate ADT allocation:
+
+$$\underbrace{A_1, \dots, A_m}_{\text{$m$ conjunctive inputs}} \;\xrightarrow{\;\;r \text{ scoped regions}\;\;}\; \underbrace{B_1, \dots, B_n}_{\text{$n$ conjunctive outputs}} \;\Big\vert{}\; \underbrace{E_1, \dots, E_k}_{\text{$k$ disjunctive exits}}$$
+
+1. **$m$ conjunctive inputs:** Multiple values/resources enter simultaneously
+   in flat slots—no currying overhead, no boxed tuple arguments.
+2. **$n$ conjunctive outputs:** Multiple results exit simultaneously on the
+   normal path (e.g., returning `(newState, result, metrics)` directly in
+   registers/slots without allocating a 3-tuple).
+3. **$k$ disjunctive exits:** Control can leave through *any one* of $k$
+   distinct exit continuations (normal return, typed error, early loop break,
+   yield). In `penelope`, handlers dispatch over these $k$ exits via a direct
+   jump table of `BranchCont` continuations rather than nested `Either`
+   pattern-match cascades.
+   *(Logically: $n$ outputs are multiplicative conjunction $\otimes$, whereas $k$
+   exits are additive/multiplicative disjunction $\oplus / \bindnasrepma$.)*
+4. **$r$ higher-order scoped regions:** Operations that accept $r$ delimited
+   subcomputations running inside a controlled lexical scope—such as loops,
+   transactional sagas, `EHandle` effect handlers, or Perceus arena checkpoints.
+   `penelope` elaborates higher-order regions in a single pass into a
+   first-order hypergraph whose topology (regions and multi-exit branches) can
+   be inspected statically before execution.
+
+> **Ergonomic Bridge — How "State" Works in `penelope` (Without a State Monad):**
+> In an ordinary monadic library (`mtl`, `effectful`), a stateful computation
+> `a -> State s b` hides `s` inside a single-input/single-output wrapper
+> `a -> (s -> (b, s))`. In `penelope`, you have two native, zero-overhead
+> choices:
+> 1. **Direct $(m, n)$ port threading (pure/local state):** Make the state an
+>    explicit input port and output port—a $(2, 2, 1, 0)$-ary morphism
+>    `(s, a) -> (s, b)`. Composing stateful steps is just polycategorical cut
+>    along the `s` wire—zero closure allocation, zero monad transformers.
+> 2. **Scoped region handler ($r = 1$, modular state):** Expose `get : () -> (s)`
+>    and `put : (s) -> ()` as first-order effect operations, and run the
+>    subcomputation inside a `runState` scoped region ($r = 1$) whose handler
+>    threads the current `s` slot across `BranchCont` resumptions.
+
+In `gargamelle`, multi-stalk contracts mirror this exact $(m, n, k, r)$ shape:
+a cross-module contract can consume $m$ upstream stalk interfaces, guarantee
+$n$ downstream stalk outputs, declare $k$ explicit failure/obstruction exits
+(instead of burying errors in sentinel strings), and bracket $r$ nested proof
+scopes.
+
+---
+
+### 2.2 Double Categories: Vertical Edits vs. Horizontal Contracts
+
+Why did `TheoryDriver.hs` suffer from split-brain state? Because a compiler
+constantly performs **two fundamentally different kinds of arrows** on the same
+objects (signatures/stalks), and cramming both into a single 1-category loses
+the distinction:
+
+1. **Vertical arrows ($f : A \to A'$)** — *structural morphisms / edits*:
+   renaming symbols, migrating a closed ADT to `polytropos` rows, splitting a
+   module, strengthening or retracting an axiom. They live in our Chapter 1
+   **restriction category** (guarded, locally undoable, not globally invertible).
+2. **Horizontal proarrows ($P : A \nrightarrow B$)** — *behavioral contracts /
+   relations*: a `LiquidSymbolicStep`, an Alive2 refinement relation, a DPO
+   rewrite span, or an $(m, n)$-ary polycategorical contract relating input
+   stalks $A$ to output stalks $B$. Horizontal arrows do *not* represent
+   deterministic edits—they represent *specifications* that implementations must
+   satisfy.
+
+A **double category** $\mathbb{D}$ puts both arrow types in the same structure
+and connects them with **2-cells (squares)**:
+
+```text
+          P  (old contract / spec)
+     A  =========================>  B
+     |                              |
+   f |          alpha               | g    (vertical structural edits)
+     |     (OrganWitness 2-cell)    |
+     v                              v
+     A' =========================>  B'
+          Q  (new contract / spec)
+```
+
+Read this square $\alpha$ directly as a compiler engineering theorem:
+> *"When the input signature is refactored vertically by $f : A \to A'$ and the
+> output signature by $g : B \to B'$, the new horizontal contract
+> $Q : A' \nrightarrow B'$ soundly refines/implements the old contract
+> $P : A \nrightarrow B$, as certified by witness $\alpha$."*
+
+In `gargamelle` and `frankenstein`, the 2-cell $\alpha$ is literally a typed
+**`OrganWitness`** (graded `AdroitEmpirical`, `SmtValidated` via Z3, or
+`FormallyProved` via Rocq/Iris)!
+
+#### Two Ways to Glue Squares — and the Interchange Law
+
+Because squares are 2-dimensional, you can paste them together in two
+directions:
+
+1. **Horizontal pasting ($\alpha \odot \beta$):** Glue module $A \nrightarrow B$
+   to module $B \nrightarrow C$ along their shared boundary $B$, producing a
+   verified pipeline $A \nrightarrow C$.
+2. **Vertical pasting ($\alpha' \circ \alpha$):** Chain refactor step 1
+   ($A \to A'$) with refactor step 2 ($A' \to A''$), composing the verification
+   witnesses across multiple compiler passes or agent turns.
+
+The **Interchange Law** requires that gluing a $2 \times 2$ grid of squares
+horizontally first and then vertically yields the exact same composite square
+as gluing vertically first and then horizontally:
+
+$$(\alpha' \odot \beta') \circ (\alpha \odot \beta) \;=\; (\alpha' \circ \alpha) \odot (\beta' \circ \beta)$$
+
+**Systems translation of the Interchange Law:**
+*"Refactoring module 1 and module 2 separately and then linking them must
+satisfy the exact same global contract as linking them first and refactoring
+the combined program."*
+When an engineering pipeline violates interchange—for example, because a
+vertical edit silently drops an axiom from one module's e-graph—separate
+compilation breaks.
+
+---
+
+### 2.3 Proarrow Equipments, Companions, and Conjoints
+
+A plain double category lets you *state* squares, but it does not automatically
+tell you how to **transport** a horizontal contract $P$ when an agent performs
+a vertical edit $f : A \to A'$. That missing superpower is what turns a double
+category into a **proarrow equipment** (also called a *framed bicategory*,
+Shulman 2008).
+
+#### Concrete Warm-Up: Graphs of Functions as Relations
+
+Before looking at the general definition, think of sets, functions (vertical),
+and binary relations (horizontal). Every ordinary function $f : A \to A'$ gives
+rise to **two** canonical relations:
+
+1. **The graph of $f$ (its *companion* $f_! : A \nrightarrow A'$):**
+   $$a \sim_{f_!} a' \iff f(a) = a'$$
+   *(Forward push: takes an element of $A$ and hands you its image under $f$.)*
+2. **The converse graph of $f$ (its *conjoint* $f^* : A' \nrightarrow A$):**
+   $$a' \sim_{f^*} a \iff f(a) = a'$$
+   *(Backward pull: asks which elements of $A$ map to $a'$ under $f$.)*
+
+Notice that $f$ does **not** have to be invertible! Even a non-invertible,
+information-losing function like `f(x) = x mod 2` has *both* a companion
+relation $f_!$ and a conjoint relation $f^*$!
+
+#### Formal Definition of Companions and Conjoints in a Double Category
+
+In a double category $\mathbb{D}$, a horizontal proarrow $f_! : A \nrightarrow A'$
+is a **companion** of the vertical morphism $f : A \to A'$ if it comes equipped
+with two canonical 2-cells (a *binding* $\eta$ and a *unbinding* $\varepsilon$):
+
+```text
+   A ===id_A===> A                 A ===f_!===> A'
+   |             |                 |             |
+ id|    eta      | f             f |    eps      | id
+   v             v                 v             v
+   A ===f_!===> A'                 A'===id_A'==> A'
+```
+
+satisfying the two **triangle identities**:
+- Vertical paste of $\eta$ over $\varepsilon$ equals the identity 2-cell on $f$.
+- Horizontal paste of $\eta$ beside $\varepsilon$ equals the identity 2-cell on $f_!$.
+
+Dually, $f^* : A' \nrightarrow A$ is a **conjoint** of $f : A \to A'$ if it
+satisfies the mirror-image squares going from $A'$ back to $A$.
+
+A double category $\mathbb{D}$ is a **(proarrow) equipment** iff **every**
+vertical morphism $f : A \to A'$ has both a companion $f_!$ and a conjoint
+$f^*$.
+
+#### The Payoff: Canonical Restriction / Transport (Killing Split-Brain State)
+
+Suppose an agent has a horizontal contract $Q : A' \nrightarrow B'$ on the
+target signatures, and performs vertical refactors $f : A \to A'$ and
+$g : B \to B'$. Inside an equipment, we **canonically** construct the
+**restricted (pulled-back) contract** $Q(f, g) : A \nrightarrow B$ by pasting
+the companion on the left and the conjoint on the right:
+
+$$Q(f, g) \;:=\; g^* \odot Q \odot f_! \;:\; A \;\xrightarrow{\;f_!\;}\; A' \;\xrightarrow{\;Q\;}\; B' \;\xrightarrow{\;g^*\;}\; B$$
+
+And symmetrically, given an old contract $P : A \nrightarrow B$ and vertical
+edits $f, g$, pushing forward computes the exact transported goal on $(A', B')$!
+
+Look at what this buys `gargamelle`'s `TheoryDriver`:
+1. **Transport is forced by the algebra:** You can no longer update a vertical
+   vertex signature (`svSig`) while forgetting to transport its horizontal
+   contract (`LiquidSymbolicStep`) or e-graph goal (`egSig`). Every vertical
+   edit carries a companion/conjoint pair that defines how contracts move
+   across it.
+2. **Bidirectional narrowing becomes a theorem, not ad-hoc code:** In Chapter 1,
+   `narrowProfunctorPipeline` manually ran a `forwardPass` and a `backwardPass`.
+   In a proarrow equipment, forward push is literally composition with the
+   companion $f_!$, and backward pull is composition with the conjoint $f^*$—and
+   the triangle identities guarantee they never fall out of sync.
+3. **Works on irreversible edits:** Because $f_!$ and $f^*$ exist for *any*
+   vertical morphism (even lossy ones), we gain full bidirectional contract
+   transport without demanding that refactors be invertible groupoid arrows.
+
+---
+
+### 2.4 Why We Build Our Own `Gargamelle.Category.Equipment` Kernel
+
+Why roll our own lightweight categorical kernel instead of depending on
+type-level Haskell libraries such as `proarrow` (or the unpublished
+`proarrow-equipment`)?
+
+| Engineering Requirement | Type-Level Library (`proarrow`) | Custom Explicit Kernel (`Gargamelle.Category.Equipment`) |
+| :--- | :--- | :--- |
+| **Objects & arrows** | GHC types and `Type -> Type -> Type` profunctors | First-class runtime ASTs, signatures, `LiquidPred`s, Z3 queries |
+| **Serialization over MCP** | Cannot easily inspect or serialize arbitrary higher-kinded Haskell functions | Trivial JSON / Dhall / SQLite serialization for `yamaarashi-exec` & `utai` |
+| **2-Cells (`OrganWitness`)** | Proof terms erased at runtime | Concrete, hash-verified certificates (`AdroitEmpirical`, `SmtValidated`, `FormallyProved`) |
+| **Law verification** | Checked only via GHC type families (hard to debug errors) | Direct QuickCheck/Hedgehog suites testing Interchange, Restriction (R.1–R.4), and Companion/Conjoint triangles |
+| **$(m, n, k, r)$ Polycategories** | Binary $1 \to 1$ profunctors only | Native multi-port contracts aligned 1-to-1 with `penelope` |
+
+---
+
+### 2.5 Everyday-Word Technical Glossary (Chapter 2 Additions)
+
+| Term | Mathematical Origin | Meaning in `gargamelle` / `penelope` |
+| :--- | :--- | :--- |
+| **Polycategory** | Sequent calculus / Cockett & Seely | Morphisms with $m$ simultaneous inputs and $n$ independent outputs, composed by wiring **one** matching port at a time (preventing cycles). |
+| **$(m, n, k, r)$-ary** | `penelope` effect calculus | $m$ input ports, $n$ output ports, $k$ disjunctive exit branches (`BranchCont`), $r$ higher-order scoped regions. |
+| **Proarrow (Horizontal Arrow)** | Double categories / profunctors | A specification, contract, or rewrite relation $P : A \nrightarrow B$ (distinct from a vertical edit $f : A \to A'$). |
+| **2-Cell (Square)** | Double categories | A verification witness (`OrganWitness`) certifying that a new horizontal contract $Q$ soundly refines an old contract $P$ under vertical edits $(f, g)$. |
+| **Interchange Law** | Double categories / 2-categories | Horizontal-then-vertical pasting equals vertical-then-horizontal pasting (separate compilation commutes with refactoring). |
+| **Companion ($f_!$)** | Proarrow equipments (Shulman) | The canonical *forward* horizontal contract induced by a vertical edit $f : A \to A'$ (generalizes the graph of a function). |
+| **Conjoint ($f^*$)** | Proarrow equipments (Shulman) | The canonical *backward* horizontal contract induced by a vertical edit $f : A \to A'$ (generalizes the converse relation of a function—exists even when $f$ is not invertible!). |
+| **Equipment Restriction** $Q(f, g)$ | Proarrow equipments | Pulling a contract $Q$ on $(A', B')$ back along vertical edits $(f, g)$ via $g^* \odot Q \odot f_!$. *(Notice this is a third use of the word "restriction", distinct from sheaf restriction $\rho_{v \to e}$ and restriction-category guards $\bar{f}$!)* |
+
+---
+
+### 2.6 Self-Check Exercises (With Worked Solutions)
+
+1. **Polycategory single-wire cut:** Why does a polycategory forbid connecting
+   *two* outputs of $f : A \to X, Y$ simultaneously to *two* inputs of
+   $g : X, Y \to B$?
+   - *Solution:* Allowing multi-wire cuts between the same pair of morphisms
+     introduces cycles into the cut graph (e.g., wiring $f$ to $g$ and $g$ back
+     to $f$ on another wire), which breaks cut elimination and allows
+     non-terminating deadlocks without an explicit trace/fixpoint operator.
+2. **Conjoint vs. inverse:** Suppose $f : \mathbb{Z} \to \mathbb{Z}$ is the
+   non-invertible projection $f(x) = x \bmod 2$ (forgetting everything except
+   parity). Does $f$ have a groupoid inverse $f^{-1}$? Does it have a conjoint
+   relation $f^*$?
+   - *Solution:* $f$ has **no** groupoid inverse because $f(0) = f(2) = 0$.
+     It **does** have a conjoint relation $f^* : \{0, 1\} \nrightarrow \mathbb{Z}$
+     relating $0$ to all even integers and $1$ to all odd integers. Pulling a
+     postcondition back along $f^*$ simply pulls back the predicate on parity
+     to the corresponding precondition on $\mathbb{Z}$!
+3. **Reading a verification square:** In a double category square with top
+   $P : A \nrightarrow B$, bottom $Q : A' \nrightarrow B'$, vertical edits
+   $f : A \to A'$ and $g : B \to B'$, and 2-cell $\alpha$, what does
+   **vertical composition** of two squares $\alpha_1$ (on $f_1, g_1$) and
+   $\alpha_2$ (on $f_2, g_2$) mean in a multi-pass compiler?
+   - *Solution:* It certifies that if pass 1 preserves the contract with witness
+     $\alpha_1$ and pass 2 preserves the resulting contract with witness
+     $\alpha_2$, then the composite pass $(f_2 \circ f_1, g_2 \circ g_1)$
+     preserves the original contract $P$ with composite witness
+     $\alpha_2 \circ \alpha_1$ (whose evidence grade is the meet/minimum of the
+     two grades, e.g., $\min(\mathrm{SmtValidated}, \mathrm{FormallyProved}) = \mathrm{SmtValidated}$).
+4. **Spotting the three "restrictions":** Match each notation to its meaning:
+   (a) $\bar{f}$, (b) $\rho_{v \to e}$, (c) $Q(f, g) = g^* \odot Q \odot f_!$.
+   - *Solution:* (a) Restriction-category precondition guard on a partial
+     command; (b) cellular-sheaf projection of a vertex stalk onto an incident
+     edge interface; (c) equipment pullback of a horizontal contract $Q$ along
+     vertical edits $(f, g)$.

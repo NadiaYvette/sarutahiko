@@ -8,9 +8,11 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module Sarutahiko.Controller.TheoryDriver
-  ( -- * 1. Bidirectional Liquid Profunctor
+  ( -- * 1. Bidirectional Liquid Profunctor & Proarrow Equipment
     LiquidSymbolicStep (..)
   , narrowProfunctorPipeline
+  , stepToPolyContract
+  , narrowProfunctorEquipment
 
     -- * 2. Coherent Theory State & Lexical Guards
   , AxiomId
@@ -45,6 +47,19 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Generics (Generic)
 
+import Gargamelle.Category.Equipment
+  ( ExitBranch (..)
+  , PolyContract (..)
+  , PortMode (..)
+  , PortSpec (..)
+  , QSpanWitness (..)
+  , ResourceDiscipline (..)
+  , VertMorph (..)
+  , VirtualSquare (..)
+  , WitnessGrade (..)
+  , restrictContract
+  , vId
+  )
 import Gargamelle.Core.Institution.Liquid
   ( LiquidModel (..)
   , LiquidPred (..)
@@ -166,6 +181,54 @@ narrowProfunctorPipeline _proxy steps0 initPre finalPost = do
             Left f   -> pure (Left f)
             Right rs -> pure (Right (updatedStep : rs))
 
+-- | Lift a @LiquidSymbolicStep@ into a $(1, 1, 1, 0)$-ary @PolyContract@.
+stepToPolyContract :: WitnessGrade -> LiquidSymbolicStep -> PolyContract WitnessGrade
+stepToPolyContract grade s = PolyContract
+  { pcName   = stepName s
+  , pcInputs = [PortSpec "v" (stepStateSort s) PortNonlinear (stepPreCondition s)]
+  , pcExits  = ExitBranch
+      { exitName    = "ok"
+      , exitOutputs = [PortSpec "v" (stepStateSort s) PortNonlinear (stepPostCondition s)]
+      , exitPred    = stepPostCondition s
+      } :| []
+  , pcRegions   = []
+  , pcWitnesses = QSpanWitness (stepName s) ResCart grade ("step:" <> stepName s) :| []
+  }
+
+-- | Equipment-backed narrowing: runs @narrowProfunctorPipeline@ and produces
+-- @VirtualSquare WitnessGrade@ certificates witnessing the vertical refinement
+-- from each original step contract to its narrowed contract.
+narrowProfunctorEquipment
+  :: forall h. Hyperdoctrine h
+  => h
+  -> [LiquidSymbolicStep]
+  -> LiquidPred
+  -> LiquidPred
+  -> IO (Either LiquidPred [VirtualSquare WitnessGrade])
+narrowProfunctorEquipment proxy steps0 initPre finalPost = do
+  res <- narrowProfunctorPipeline proxy steps0 initPre finalPost
+  pure $ fmap (zipWith mkSquare steps0) res
+  where
+    mkSquare :: LiquidSymbolicStep -> LiquidSymbolicStep -> VirtualSquare WitnessGrade
+    mkSquare orig narrowed =
+      let topC = stepToPolyContract SmtValidated orig
+          botC = stepToPolyContract SmtValidated narrowed
+          morph = VertMorph
+            { vmId        = "narrow:" <> stepName orig
+            , vmSource    = stepName orig
+            , vmTarget    = stepName narrowed
+            , vmPortMap   = Map.singleton "v" "v"
+            , vmAddedPred = stepPreCondition narrowed
+            }
+      in VirtualSquare
+           { vsId       = "sq:" <> stepName orig
+           , vsTopChain = [topC]
+           , vsBottom   = botC
+           , vsLeft     = morph
+           , vsRight    = morph
+           , vsWitness  = QSpanWitness ("narrow:" <> stepName orig) ResCart SmtValidated ("eq:" <> stepName orig)
+           }
+
 --------------------------------------------------------------------------------
 -- 2. Coherent Theory State, Lexical Guards & Restriction Category Commands
 --------------------------------------------------------------------------------
@@ -188,18 +251,20 @@ mkValidSymName raw
     stripped = T.strip raw
 
 data TheorySnapshot = TheorySnapshot
-  { snapSheaf          :: LiquidCellularSheaf
-  , snapVertexGraphs   :: Map VertexId (EClassId, RBase, AbductiveEGraph)
-  , snapVertexAxioms   :: Map VertexId (Map AxiomId LiquidPred)
-  , snapSaturationFuel :: Int
+  { snapSheaf           :: LiquidCellularSheaf
+  , snapVertexGraphs    :: Map VertexId (EClassId, RBase, AbductiveEGraph)
+  , snapVertexAxioms    :: Map VertexId (Map AxiomId LiquidPred)
+  , snapVertexContracts :: Map VertexId (PolyContract WitnessGrade)
+  , snapSaturationFuel  :: Int
   } deriving stock (Generic)
 
 data TheoryState = TheoryState
-  { tsSheaf          :: LiquidCellularSheaf
-  , tsVertexGraphs   :: Map VertexId (EClassId, RBase, AbductiveEGraph)
-  , tsVertexAxioms   :: Map VertexId (Map AxiomId LiquidPred)
-  , tsSaturationFuel :: Int
-  , tsCheckpoints    :: Map CheckpointId TheorySnapshot
+  { tsSheaf           :: LiquidCellularSheaf
+  , tsVertexGraphs    :: Map VertexId (EClassId, RBase, AbductiveEGraph)
+  , tsVertexAxioms    :: Map VertexId (Map AxiomId LiquidPred)
+  , tsVertexContracts :: Map VertexId (PolyContract WitnessGrade)
+  , tsSaturationFuel  :: Int
+  , tsCheckpoints     :: Map CheckpointId TheorySnapshot
   } deriving stock (Generic)
 
 initTheoryState
@@ -207,11 +272,12 @@ initTheoryState
   -> Map VertexId (EClassId, RBase, AbductiveEGraph)
   -> TheoryState
 initTheoryState sh vgs = TheoryState
-  { tsSheaf          = sh
-  , tsVertexGraphs   = vgs
-  , tsVertexAxioms   = Map.empty
-  , tsSaturationFuel = 3
-  , tsCheckpoints    = Map.empty
+  { tsSheaf           = sh
+  , tsVertexGraphs    = vgs
+  , tsVertexAxioms    = Map.empty
+  , tsVertexContracts = Map.empty
+  , tsSaturationFuel  = 3
+  , tsCheckpoints     = Map.empty
   }
 
 -- | The high-level Theory Command DSL emitted by the LLM.
@@ -251,17 +317,25 @@ data DeductiveSynthesisOutcome
   | SynthesisBlocked (NonEmpty VertexObstruction)
   deriving stock (Show, Generic)
 
--- | Recompute synchronized @sigPathCond@ on both @svSig@ and @egSig@.
+-- | Recompute synchronized @sigPathCond@ on both @svSig@ and @egSig@,
+-- and transport the vertex's horizontal @PolyContract@ via the equipment.
 syncVertexAxioms :: VertexId -> Map AxiomId LiquidPred -> TheoryState -> TheoryState
 syncVertexAxioms vid axMap st =
   let axList = Map.elems axMap
       sh0 = tsSheaf st
       sh1 = sh0 { sheafVertices = Map.adjust (\v -> v { svSig = (svSig v) { sigPathCond = axList } }) vid (sheafVertices sh0) }
       vgs1 = Map.adjust (\(cid, rb, eg) -> (cid, rb, eg { egSig = (egSig eg) { sigPathCond = axList } })) vid (tsVertexGraphs st)
+      axPred = case axList of
+        []  -> PTrue
+        [p] -> p
+        ps  -> PAnd ps
+      morph = VertMorph ("sync:" <> vid) vid vid Map.empty axPred
+      contracts1 = Map.adjust (restrictContract morph (vId vid)) vid (tsVertexContracts st)
   in st
-    { tsSheaf        = sh1
-    , tsVertexGraphs = vgs1
-    , tsVertexAxioms = Map.insert vid axMap (tsVertexAxioms st)
+    { tsSheaf           = sh1
+    , tsVertexGraphs    = vgs1
+    , tsVertexAxioms    = Map.insert vid axMap (tsVertexAxioms st)
+    , tsVertexContracts = contracts1
     }
 
 checkCommandPreconditions :: TheoryState -> TheoryCommand -> [CommandRejection]
@@ -332,7 +406,9 @@ applyTheoryCommand proxy st cmd = case checkCommandPreconditions st cmd of
             then tsVertexGraphs st
             else Map.insert vid (EClassId 0, defaultGoal, defaultEg) (tsVertexGraphs st)
           axs1 = Map.insertWith (\_ old -> old) vid Map.empty (tsVertexAxioms st)
-      pure $ Right st { tsSheaf = sh1, tsVertexGraphs = vgs1, tsVertexAxioms = axs1 }
+          defaultContract = stepToPolyContract AdroitEmpirical (LiquidSymbolicStep vid (rRefine defaultGoal) (rRefine defaultGoal) (rSort defaultGoal) Map.empty Nothing)
+          contracts1 = Map.insertWith (\_ old -> old) vid defaultContract (tsVertexContracts st)
+      pure $ Right st { tsSheaf = sh1, tsVertexGraphs = vgs1, tsVertexAxioms = axs1, tsVertexContracts = contracts1 }
 
     DeclareComponentEdge eSpec ->
       let sh0 = tsSheaf st
@@ -374,9 +450,10 @@ applyTheoryCommand proxy st cmd = case checkCommandPreconditions st cmd of
             , sheafEdges    = Map.filter (\e -> seSourceVert e /= vid && seTargetVert e /= vid) (sheafEdges sh0)
             }
       in pure $ Right st
-        { tsSheaf        = sh1
-        , tsVertexGraphs = Map.delete vid (tsVertexGraphs st)
-        , tsVertexAxioms = Map.delete vid (tsVertexAxioms st)
+        { tsSheaf           = sh1
+        , tsVertexGraphs    = Map.delete vid (tsVertexGraphs st)
+        , tsVertexAxioms    = Map.delete vid (tsVertexAxioms st)
+        , tsVertexContracts = Map.delete vid (tsVertexContracts st)
         }
 
     AddQualifier vid qPred ->
@@ -392,10 +469,11 @@ applyTheoryCommand proxy st cmd = case checkCommandPreconditions st cmd of
 
     SaveCheckpoint cpId ->
       let snap = TheorySnapshot
-            { snapSheaf          = tsSheaf st
-            , snapVertexGraphs   = tsVertexGraphs st
-            , snapVertexAxioms   = tsVertexAxioms st
-            , snapSaturationFuel = tsSaturationFuel st
+            { snapSheaf           = tsSheaf st
+            , snapVertexGraphs    = tsVertexGraphs st
+            , snapVertexAxioms    = tsVertexAxioms st
+            , snapVertexContracts = tsVertexContracts st
+            , snapSaturationFuel  = tsSaturationFuel st
             }
       in pure $ Right st { tsCheckpoints = Map.insert cpId snap (tsCheckpoints st) }
 
@@ -403,10 +481,11 @@ applyTheoryCommand proxy st cmd = case checkCommandPreconditions st cmd of
       case Map.lookup cpId (tsCheckpoints st) of
         Nothing -> pure (Left (MissingCheckpoint cpId :| []))
         Just snap -> pure $ Right st
-          { tsSheaf          = snapSheaf snap
-          , tsVertexGraphs   = snapVertexGraphs snap
-          , tsVertexAxioms   = snapVertexAxioms snap
-          , tsSaturationFuel = snapSaturationFuel snap
+          { tsSheaf           = snapSheaf snap
+          , tsVertexGraphs    = snapVertexGraphs snap
+          , tsVertexAxioms    = snapVertexAxioms snap
+          , tsVertexContracts = snapVertexContracts snap
+          , tsSaturationFuel  = snapSaturationFuel snap
           }
 
 -- | Apply a batch of TheoryCommands, accumulating ALL rejections across commands

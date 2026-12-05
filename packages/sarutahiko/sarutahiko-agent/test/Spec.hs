@@ -62,6 +62,7 @@ import Sarutahiko.Controller.TheoryDriver
   , executeTheoryCommandsAndSynthesize
   , initTheoryState
   , mkValidSymName
+  , narrowProfunctorEquipment
   , narrowProfunctorPipeline
   , restrictCommand
   )
@@ -139,6 +140,7 @@ tests = testGroup "Sarutahiko Agent Core Test Suite"
       , testProperty "6. Batch applyTheoryCommands accumulates all rejections and rolls back atomically" prop_batchMultiErrorRollback
       , testProperty "7. SaveCheckpoint and RollbackToCheckpoint restore exact TheoryState" prop_checkpointRollback
       , testProperty "8. Unsynthesizable vertex returns SynthesisBlocked without unresolvable_stalk_" prop_honestSynthesisBlocked
+      , testProperty "9. Equipment narrowing produces VirtualSquares and transports vertex contracts" prop_equipmentNarrowingAndTransport
       ]
   , testGroup "Sarutahiko.Orchestrator.CoEvolutionLoop"
       [ testProperty "1. stepCoEvolutionMachine transitions through Wake -> Sheaf -> Completed" prop_coevolution_transitions
@@ -597,6 +599,24 @@ prop_honestSynthesisBlocked = property $ do
       let txt = T.concat (map voReason (NE.toList obs))
       assert (not ("unresolvable_stalk_" `T.isInfixOf` txt))
     _ -> failure
+
+prop_equipmentNarrowingAndTransport :: Property
+prop_equipmentNarrowingAndTransport = property $ do
+  let step1 = LiquidSymbolicStep "step1" (PRel Gt (PVar "v") (PIntLit 0)) (PRel Ge (PVar "v") (PIntLit 1)) SortInt Map.empty Nothing
+  eqRes <- evalIO $ narrowProfunctorEquipment Z3Hyperdoctrine [step1] (PRel Gt (PVar "v") (PIntLit 0)) (PRel Ge (PVar "v") (PIntLit 1))
+  case eqRes of
+    Left _ -> failure
+    Right sqs -> length sqs === 1
+  let st0 = initTheoryState (LiquidCellularSheaf Map.empty Map.empty) Map.empty
+      v1 = mkTestVertex "v1"
+      ax = PRel Gt (PVar "v") (PIntLit 0)
+  cmdRes <- evalIO $ applyTheoryCommands Z3Hyperdoctrine st0
+    [ DeclareVertexStalk v1
+    , StrengthenStalkAxiom "v1" "ax1" ax
+    ]
+  case cmdRes of
+    Left _ -> failure
+    Right stFinal -> assert (Map.member "v1" (tsVertexContracts stFinal))
 
 
 --------------------------------------------------------------------------------
