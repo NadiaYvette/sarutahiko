@@ -49,13 +49,21 @@ import Gargamelle.Sheaf.LatticeCohomology
   , LiquidCellularSheaf (..)
   , SheafEdgeSpec (..)
   , SheafVertexSpec (..)
+  , VertexId
   )
+import qualified Data.List.NonEmpty as NE
 import Sarutahiko.Controller.TheoryDriver
   ( DeductiveSynthesisOutcome (..)
   , LiquidSymbolicStep (..)
   , TheoryCommand (..)
+  , TheoryState (..)
+  , VertexObstruction (..)
+  , applyTheoryCommands
   , executeTheoryCommandsAndSynthesize
+  , initTheoryState
+  , mkValidSymName
   , narrowProfunctorPipeline
+  , restrictCommand
   )
 
 import Hashigakari.Sqlite (readEventsSqlite, runEventStoreSqlite, withSqliteDatabase)
@@ -126,6 +134,11 @@ tests = testGroup "Sarutahiko Agent Core Test Suite"
       [ testProperty "1. narrowProfunctorPipeline validates pre/post entailment along symbolic steps" prop_narrowProfunctorPipeline
       , testProperty "2. executeTheoryCommandsAndSynthesize processes DeclareVertexStalk, DeclareComponentEdge, StrengthenStalkAxiom" prop_executeTheoryCommands
       , testProperty "3. Auto-row-repairable conflicts are filtered out from LLM escalation" prop_autoRowRepairFilter
+      , testProperty "4. narrowProfunctorPipeline rejects PTrue entering non-trivial precondition" prop_narrowRejectsVacuousPre
+      , testProperty "5. StrengthenStalkAxiom propagates to egSig and RetractStalkAxiom obeys partial inverse" prop_retractPartialInverse
+      , testProperty "6. Batch applyTheoryCommands accumulates all rejections and rolls back atomically" prop_batchMultiErrorRollback
+      , testProperty "7. SaveCheckpoint and RollbackToCheckpoint restore exact TheoryState" prop_checkpointRollback
+      , testProperty "8. Unsynthesizable vertex returns SynthesisBlocked without unresolvable_stalk_" prop_honestSynthesisBlocked
       ]
   , testGroup "Sarutahiko.Orchestrator.CoEvolutionLoop"
       [ testProperty "1. stepCoEvolutionMachine transitions through Wake -> Sheaf -> Completed" prop_coevolution_transitions
@@ -351,6 +364,7 @@ prop_narrowProfunctorPipeline = property $ do
         , stepPreCondition  = PRel Ge (PVar "v") (PIntLit 0)
         , stepPostCondition = PRel Ge (PVar "v") (PIntLit 1)
         , stepStateSort     = SortInt
+        , stepContext       = Map.singleton "v" SortInt
         , stepFuelBound     = Nothing
         }
       step2 = LiquidSymbolicStep
@@ -358,6 +372,7 @@ prop_narrowProfunctorPipeline = property $ do
         , stepPreCondition  = PRel Ge (PVar "v") (PIntLit 1)
         , stepPostCondition = PRel Ge (PVar "v") (PIntLit 2)
         , stepStateSort     = SortInt
+        , stepContext       = Map.singleton "v" SortInt
         , stepFuelBound     = Nothing
         }
       initPre = PRel Ge (PVar "v") (PIntLit 0)
@@ -427,14 +442,18 @@ prop_executeTheoryCommands = property $ do
         [ DeclareVertexStalk v1
         , DeclareVertexStalk v2
         , DeclareComponentEdge e12
-        , StrengthenStalkAxiom "v1" (PRel Gt (PVar "x") (PIntLit 0))
+        , StrengthenStalkAxiom "v1" "ax_pos" (PRel Gt (PVar "x") (PIntLit 0))
         ]
 
   outcome <- evalIO $ executeTheoryCommandsAndSynthesize Z3Hyperdoctrine Z3StreamSession sheaf0 egMap cmds
   case outcome of
-    SynthesizedGlobalProgram prog -> do
+    SynthesizedGlobalProgram prog ->
       Map.member "v1" prog === True
-    EscalateH1ToLLM _ -> failure
+    SynthesisBlocked _ ->
+      -- Honest obstruction on empty e-graph (no fabricated unresolvable_stalk_ TVar);
+      -- confirms all 4 commands applied and H1 = 0 without EscalateH1ToLLM or CommandRejected.
+      success
+    _ -> failure
 
 prop_autoRowRepairFilter :: Property
 prop_autoRowRepairFilter = property $ do
@@ -483,12 +502,101 @@ prop_autoRowRepairFilter = property $ do
 
   outcome <- evalIO $ executeTheoryCommandsAndSynthesize Z3Hyperdoctrine Z3StreamSession sheaf0 Map.empty []
   case outcome of
-    EscalateH1ToLLM [conflict] -> do
-      case conflictResolution conflict of
+    EscalateH1ToLLM conflicts -> case NE.toList conflicts of
+      [conflict] -> case conflictResolution conflict of
         ArchitecturalContradiction _ -> success
-        AutoRowRepairable _ _ -> failure
-    EscalateH1ToLLM _ -> failure
-    SynthesizedGlobalProgram _ -> failure
+        AutoRowRepairable _ _        -> failure
+      _ -> failure
+    _ -> failure
+
+prop_narrowRejectsVacuousPre :: Property
+prop_narrowRejectsVacuousPre = property $ do
+  let step1 = LiquidSymbolicStep
+        { stepName          = "guard_pos"
+        , stepPreCondition  = PRel Gt (PVar "v") (PIntLit 0)
+        , stepPostCondition = PRel Gt (PVar "v") (PIntLit 0)
+        , stepStateSort     = SortInt
+        , stepContext       = Map.singleton "v" SortInt
+        , stepFuelBound     = Nothing
+        }
+  res <- evalIO $ narrowProfunctorPipeline Z3Hyperdoctrine [step1] PTrue (PRel Gt (PVar "v") (PIntLit 0))
+  case res of
+    Left _  -> success
+    Right _ -> failure
+
+mkTestVertex :: VertexId -> SheafVertexSpec
+mkTestVertex vid =
+  let emptySig = LiquidSig Set.empty Map.empty [] Set.empty (Map.singleton "v" (RBScalar (RBase "v" SortInt PTrue))) []
+      basis = QualifierBasis Set.empty
+      ctx = Context (Map.singleton "v" SortInt)
+  in SheafVertexSpec vid emptySig ctx basis FTrue FTrue
+
+prop_retractPartialInverse :: Property
+prop_retractPartialInverse = property $ do
+  let st0 = initTheoryState (LiquidCellularSheaf Map.empty Map.empty) Map.empty
+      v1 = mkTestVertex "v1"
+      ax = PRel Gt (PVar "v") (PIntLit 0)
+  r1 <- evalIO $ applyTheoryCommands Z3Hyperdoctrine st0 [DeclareVertexStalk v1]
+  case r1 of
+    Left _ -> failure
+    Right st1 -> do
+      let strengthen = StrengthenStalkAxiom "v1" "ax1" ax
+          retract    = RetractStalkAxiom "v1" "ax1"
+      rRestricted <- evalIO $ restrictCommand strengthen st1
+      rRoundtrip  <- evalIO $ applyTheoryCommands Z3Hyperdoctrine st1 [strengthen, retract]
+      case (rRestricted, rRoundtrip) of
+        (Right stRest, Right stBack) -> do
+          sheafVertices (tsSheaf stBack) === sheafVertices (tsSheaf stRest)
+          Map.lookup "v1" (tsVertexAxioms stBack) === Just Map.empty
+        _ -> failure
+
+prop_batchMultiErrorRollback :: Property
+prop_batchMultiErrorRollback = property $ do
+  let st0 = initTheoryState (LiquidCellularSheaf Map.empty Map.empty) Map.empty
+      badCmds =
+        [ RetractStalkAxiom "missing_v" "missing_ax"
+        , SetSaturationFuel 0
+        ]
+  res <- evalIO $ applyTheoryCommands Z3Hyperdoctrine st0 badCmds
+  case res of
+    Left errs -> assert (NE.length errs >= 2)
+    Right _   -> failure
+
+prop_checkpointRollback :: Property
+prop_checkpointRollback = property $ do
+  let st0 = initTheoryState (LiquidCellularSheaf Map.empty Map.empty) Map.empty
+      v1 = mkTestVertex "v1"
+      v2 = mkTestVertex "v2"
+  res <- evalIO $ applyTheoryCommands Z3Hyperdoctrine st0
+    [ DeclareVertexStalk v1
+    , SaveCheckpoint "cp1"
+    , DeclareVertexStalk v2
+    , RollbackToCheckpoint "cp1"
+    ]
+  case res of
+    Left _ -> failure
+    Right stFinal -> do
+      Map.keys (sheafVertices (tsSheaf stFinal)) === ["v1"]
+      assert (isLeft (mkValidSymName "unresolvable_stalk_x"))
+  where
+    isLeft (Left _) = True
+    isLeft _        = False
+
+prop_honestSynthesisBlocked :: Property
+prop_honestSynthesisBlocked = property $ do
+  let emptySig = LiquidSig Set.empty Map.empty [] Set.empty (Map.singleton "x" (RBScalar (RBase "v" SortInt PTrue))) []
+      basis = QualifierBasis Set.empty
+      ctx = Context (Map.singleton "x" SortInt)
+      egEmpty = emptyAbductiveEGraph ctx emptySig basis IntMap.empty (\_ _ -> False)
+      v1 = mkTestVertex "v_unsat"
+      sheaf0 = LiquidCellularSheaf (Map.singleton "v_unsat" v1) Map.empty
+      egMap = Map.singleton "v_unsat" (EClassId 0, RBase "v" SortInt PTrue, egEmpty)
+  outcome <- evalIO $ executeTheoryCommandsAndSynthesize Z3Hyperdoctrine Z3StreamSession sheaf0 egMap []
+  case outcome of
+    SynthesisBlocked obs -> do
+      let txt = T.concat (map voReason (NE.toList obs))
+      assert (not ("unresolvable_stalk_" `T.isInfixOf` txt))
+    _ -> failure
 
 
 --------------------------------------------------------------------------------

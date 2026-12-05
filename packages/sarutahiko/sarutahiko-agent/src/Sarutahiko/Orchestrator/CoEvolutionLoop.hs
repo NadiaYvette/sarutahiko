@@ -517,6 +517,7 @@ injectBankAcrossSheaf bank sheaf0 bundles0 =
             , stepPreCondition  = PTrue
             , stepPostCondition = PTrue
             , stepStateSort     = SortInt
+            , stepContext       = Map.singleton "v" SortInt
             , stepFuelBound     = Nothing
             }
         | c <- Map.elems (bankCombinators bank)
@@ -584,7 +585,7 @@ applyTheoryCommand (sh, vbs) = \case
               eg1 = eg0 { egWitnessModels = IntMap.insert nextKey witnessMdl (egWitnessModels eg0) }
           in b { vsbEGraph = eg1 }
     in (sh, Map.adjust addModel vid vbs)
-  StrengthenStalkAxiom vid ax ->
+  StrengthenStalkAxiom vid _axId ax ->
     let addAxV v = v
           { svSig            = (svSig v) { sigPathCond = ax : sigPathCond (svSig v) }
           , svLocalGuarantee = FAnd [FAtom ax, svLocalGuarantee v]
@@ -596,6 +597,7 @@ applyTheoryCommand (sh, vbs) = \case
     in ( sh { sheafVertices = Map.adjust addAxV vid (sheafVertices sh) }
        , Map.adjust addAxB vid vbs
        )
+  _ -> (sh, vbs)
 
 applyResolutionToState
   :: Map VertexId AmbiguityQuery

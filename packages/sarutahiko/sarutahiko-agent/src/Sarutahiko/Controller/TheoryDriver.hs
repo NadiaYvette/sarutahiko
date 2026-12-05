@@ -12,35 +12,57 @@ module Sarutahiko.Controller.TheoryDriver
     LiquidSymbolicStep (..)
   , narrowProfunctorPipeline
 
-    -- * 2. LLM Theory-Level Command Language
+    -- * 2. Coherent Theory State & Lexical Guards
+  , AxiomId
+  , CheckpointId
+  , InvalidSymName (..)
+  , mkValidSymName
+  , TheorySnapshot (..)
+  , TheoryState (..)
+  , initTheoryState
+
+    -- * 3. LLM Theory-Level Command Language & Restriction Category
   , TheoryCommand (..)
+  , CommandRejection (..)
+  , VertexObstruction (..)
   , DeductiveSynthesisOutcome (..)
+  , restrictCommand
+  , applyTheoryCommand
+  , applyTheoryCommands
   , executeTheoryCommandsAndSynthesize
   , synthesizeVertexWithAutoMeasure
   ) where
 
-import Control.Monad (foldM)
+import Control.Monad.IO.Class (MonadIO, liftIO)
 import qualified Data.IntMap.Strict as IntMap
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
+import Data.Text (Text)
+import qualified Data.Text as T
 import GHC.Generics (Generic)
 
 import Gargamelle.Core.Institution.Liquid
   ( LiquidModel (..)
   , LiquidPred (..)
   , LiquidSig (..)
-  , LiquidSort
+  , LiquidSort (..)
+  , Qualifier (..)
   , RBase (..)
+  , RType (..)
   , SymName
   , SynTerm (..)
   )
 import Gargamelle.Equational.AbductiveEGraph
   ( AbductiveEGraph (..)
   , DPORule (..)
-  , EClassId
+  , EClassId (..)
   , Z3StreamSession
   , applyAbductiveDPORule
+  , emptyAbductiveEGraph
   , extractVerifiedDecisionTree
   , propagateGuardedFrontiers
   )
@@ -72,19 +94,17 @@ import Gargamelle.Sheaf.LatticeCohomology
 --------------------------------------------------------------------------------
 
 -- | A symbolic step profunctor representing a localized computation step with
--- pre/post conditions, sort constraints, and optional fuel bounds.
+-- pre/post conditions, sort constraints, multi-variable context, and optional fuel bounds.
 data LiquidSymbolicStep = LiquidSymbolicStep
   { stepName          :: SymName
   , stepPreCondition  :: LiquidPred
   , stepPostCondition :: LiquidPred
   , stepStateSort     :: LiquidSort
+  , stepContext       :: Map SymName LiquidSort
   , stepFuelBound     :: Maybe Integer
   } deriving stock (Eq, Show, Generic)
 
 -- | Validates and narrows pre/post entailment along a pipeline of symbolic steps.
--- Performs a forward covariant push (checking each step's post-condition is supported
--- by its pre-condition / incoming premise) and a backward contravariant pull
--- (checking each step's pre-condition satisfies required backward goals).
 narrowProfunctorPipeline
   :: forall h. Hyperdoctrine h
   => h
@@ -103,23 +123,25 @@ narrowProfunctorPipeline _proxy steps0 initPre finalPost = do
         Right narrowedRev -> pure (Right (reverse narrowedRev))
   where
     stepCtx :: LiquidSymbolicStep -> Context
-    stepCtx s = Context (Map.singleton "v" (stepStateSort s))
+    stepCtx s
+      | Map.null (stepContext s) = Context (Map.singleton "v" (stepStateSort s))
+      | otherwise                = Context (stepContext s)
 
     forwardPass :: LiquidPred -> [LiquidSymbolicStep] -> IO (Either LiquidPred [LiquidSymbolicStep])
     forwardPass _ [] = pure (Right [])
     forwardPass incomingPre (s : ss) = do
-      let combinedPre = case incomingPre of
-            PTrue -> stepPreCondition s
-            p     -> case stepPreCondition s of
-              PTrue -> p
-              sp    -> PAnd [p, sp]
-          ctx = stepCtx s
-      -- Check that combined incoming premise entails stepPreCondition s
-      preHolds <- entails @h ctx (FAtom combinedPre) (FAtom (stepPreCondition s))
+      let ctx = stepCtx s
+      -- Non-vacuous forward entailment: incomingPre must entail stepPreCondition s BEFORE conjoining.
+      preHolds <- entails @h ctx (FAtom incomingPre) (FAtom (stepPreCondition s))
       if not preHolds
         then pure (Left (stepPreCondition s))
         else do
-          let updatedStep = s { stepPreCondition = combinedPre }
+          let combinedPre = case incomingPre of
+                PTrue -> stepPreCondition s
+                p     -> case stepPreCondition s of
+                  PTrue -> p
+                  sp    -> PAnd [p, sp]
+              updatedStep = s { stepPreCondition = combinedPre }
           rest <- forwardPass (stepPostCondition updatedStep) ss
           case rest of
             Left f   -> pure (Left f)
@@ -134,7 +156,6 @@ narrowProfunctorPipeline _proxy steps0 initPre finalPost = do
               PTrue -> p
               sp    -> PAnd [sp, p]
           ctx = stepCtx s
-      -- Check that stepPostCondition entails the required goalPost
       postHolds <- entails @h ctx (FAtom (stepPostCondition s)) (FAtom goalPost)
       if not postHolds
         then pure (Left goalPost)
@@ -146,32 +167,269 @@ narrowProfunctorPipeline _proxy steps0 initPre finalPost = do
             Right rs -> pure (Right (updatedStep : rs))
 
 --------------------------------------------------------------------------------
--- 2. LLM Theory-Level Command Language
+-- 2. Coherent Theory State, Lexical Guards & Restriction Category Commands
 --------------------------------------------------------------------------------
 
--- | The high-level Theory Command DSL emitted by the LLM (no concrete code tokens).
+type AxiomId = Text
+type CheckpointId = Text
+
+data InvalidSymName
+  = EmptySymName
+  | ForbiddenSymPrefix Text
+  deriving stock (Eq, Show, Generic)
+
+mkValidSymName :: Text -> Either InvalidSymName SymName
+mkValidSymName raw
+  | T.null stripped                        = Left EmptySymName
+  | "unresolvable_" `T.isPrefixOf` stripped = Left (ForbiddenSymPrefix "unresolvable_")
+  | "__sentinel_" `T.isPrefixOf` stripped   = Left (ForbiddenSymPrefix "__sentinel_")
+  | otherwise                              = Right stripped
+  where
+    stripped = T.strip raw
+
+data TheorySnapshot = TheorySnapshot
+  { snapSheaf          :: LiquidCellularSheaf
+  , snapVertexGraphs   :: Map VertexId (EClassId, RBase, AbductiveEGraph)
+  , snapVertexAxioms   :: Map VertexId (Map AxiomId LiquidPred)
+  , snapSaturationFuel :: Int
+  } deriving stock (Generic)
+
+data TheoryState = TheoryState
+  { tsSheaf          :: LiquidCellularSheaf
+  , tsVertexGraphs   :: Map VertexId (EClassId, RBase, AbductiveEGraph)
+  , tsVertexAxioms   :: Map VertexId (Map AxiomId LiquidPred)
+  , tsSaturationFuel :: Int
+  , tsCheckpoints    :: Map CheckpointId TheorySnapshot
+  } deriving stock (Generic)
+
+initTheoryState
+  :: LiquidCellularSheaf
+  -> Map VertexId (EClassId, RBase, AbductiveEGraph)
+  -> TheoryState
+initTheoryState sh vgs = TheoryState
+  { tsSheaf          = sh
+  , tsVertexGraphs   = vgs
+  , tsVertexAxioms   = Map.empty
+  , tsSaturationFuel = 3
+  , tsCheckpoints    = Map.empty
+  }
+
+-- | The high-level Theory Command DSL emitted by the LLM.
 data TheoryCommand
   = DeclareVertexStalk SheafVertexSpec
-  -- ^ Defines a component's signature, Polytropos row schema, and Penelope budget.
   | DeclareComponentEdge SheafEdgeSpec
-  -- ^ Wires two vertices together via restriction morphisms.
   | ProposeDPORewriteLaw VertexId DPORule
-  -- ^ Proposes an algebraic law (L <- K -> R) for DPO saturation.
   | InjectBoundaryWitness VertexId LiquidModel
-  -- ^ Seeds an intuitive edge-case witness model into Persistence.Beam.
-  | StrengthenStalkAxiom VertexId LiquidPred
-  -- ^ Resolves escalated architectural contradictions by adding a domain axiom.
+  | StrengthenStalkAxiom VertexId AxiomId LiquidPred
+  | RetractStalkAxiom VertexId AxiomId
+  | RemoveVertexStalk VertexId
+  | AddQualifier VertexId LiquidPred
+  | SetSaturationFuel Int
+  | SaveCheckpoint CheckpointId
+  | RollbackToCheckpoint CheckpointId
+
+data CommandRejection
+  = MissingVertex VertexId
+  | MissingEdgeSource VertexId
+  | MissingEdgeTarget VertexId
+  | MissingAxiom VertexId AxiomId
+  | MissingCheckpoint CheckpointId
+  | InvalidSaturationFuel Int
+  | InvalidSymbolName InvalidSymName
+  deriving stock (Eq, Show, Generic)
+
+data VertexObstruction = VertexObstruction
+  { voVertexId :: VertexId
+  , voReason   :: Text
+  } deriving stock (Eq, Show, Generic)
 
 -- | Outcome of deductive synthesis across all sheaf vertices.
 data DeductiveSynthesisOutcome
   = SynthesizedGlobalProgram (Map VertexId SynTerm)
-  -- ^ Complete verified concrete code emitted deterministically.
-  | EscalateH1ToLLM [H1QualifierConflict]
-  -- ^ Irreducible architectural contradictions escalated to the LLM.
+  | EscalateH1ToLLM (NonEmpty H1QualifierConflict)
+  | CommandRejected (NonEmpty CommandRejection)
+  | SynthesisBlocked (NonEmpty VertexObstruction)
   deriving stock (Show, Generic)
 
--- | Executes high-level theory commands, tests sheaf cohomology, filters auto-repaired
--- row conflicts, and independently synthesizes all vertex stalks when H^1 = 0.
+-- | Recompute synchronized @sigPathCond@ on both @svSig@ and @egSig@.
+syncVertexAxioms :: VertexId -> Map AxiomId LiquidPred -> TheoryState -> TheoryState
+syncVertexAxioms vid axMap st =
+  let axList = Map.elems axMap
+      sh0 = tsSheaf st
+      sh1 = sh0 { sheafVertices = Map.adjust (\v -> v { svSig = (svSig v) { sigPathCond = axList } }) vid (sheafVertices sh0) }
+      vgs1 = Map.adjust (\(cid, rb, eg) -> (cid, rb, eg { egSig = (egSig eg) { sigPathCond = axList } })) vid (tsVertexGraphs st)
+  in st
+    { tsSheaf        = sh1
+    , tsVertexGraphs = vgs1
+    , tsVertexAxioms = Map.insert vid axMap (tsVertexAxioms st)
+    }
+
+checkCommandPreconditions :: TheoryState -> TheoryCommand -> [CommandRejection]
+checkCommandPreconditions st = \case
+  DeclareVertexStalk vSpec ->
+    case mkValidSymName (svVertexId vSpec) of
+      Left inv -> [InvalidSymbolName inv]
+      Right _  -> []
+  DeclareComponentEdge eSpec ->
+    let verts = sheafVertices (tsSheaf st)
+        srcErr = [MissingEdgeSource (seSourceVert eSpec) | not (Map.member (seSourceVert eSpec) verts)]
+        tgtErr = [MissingEdgeTarget (seTargetVert eSpec) | not (Map.member (seTargetVert eSpec) verts)]
+    in srcErr ++ tgtErr
+  ProposeDPORewriteLaw vid _ ->
+    [MissingVertex vid | not (Map.member vid (tsVertexGraphs st))]
+  InjectBoundaryWitness vid _ ->
+    [MissingVertex vid | not (Map.member vid (tsVertexGraphs st))]
+  StrengthenStalkAxiom vid axId _ ->
+    let vErr = [MissingVertex vid | not (Map.member vid (sheafVertices (tsSheaf st)))]
+        aErr = case mkValidSymName axId of
+          Left inv -> [InvalidSymbolName inv]
+          Right _  -> []
+    in vErr ++ aErr
+  RetractStalkAxiom vid axId ->
+    if not (Map.member vid (sheafVertices (tsSheaf st)))
+      then [MissingVertex vid]
+      else case Map.lookup vid (tsVertexAxioms st) >>= Map.lookup axId of
+        Nothing -> [MissingAxiom vid axId]
+        Just _  -> []
+  RemoveVertexStalk vid ->
+    [MissingVertex vid | not (Map.member vid (sheafVertices (tsSheaf st)))]
+  AddQualifier vid _ ->
+    [MissingVertex vid | not (Map.member vid (sheafVertices (tsSheaf st)))]
+  SetSaturationFuel fuel ->
+    [InvalidSaturationFuel fuel | fuel <= 0]
+  SaveCheckpoint cpId ->
+    case mkValidSymName cpId of
+      Left inv -> [InvalidSymbolName inv]
+      Right _  -> []
+  RollbackToCheckpoint cpId ->
+    [MissingCheckpoint cpId | not (Map.member cpId (tsCheckpoints st))]
+
+-- | Restriction idempotent: checks all preconditions of a command without mutating state.
+restrictCommand :: Applicative m => TheoryCommand -> TheoryState -> m (Either (NonEmpty CommandRejection) TheoryState)
+restrictCommand cmd st = pure $ case checkCommandPreconditions st cmd of
+  (r:rs) -> Left (r :| rs)
+  []     -> Right st
+
+-- | Apply a single TheoryCommand with strict restriction-category precondition checking.
+applyTheoryCommand
+  :: (MonadIO m, LiquidSubHyperdoctrine h)
+  => h
+  -> TheoryState
+  -> TheoryCommand
+  -> m (Either (NonEmpty CommandRejection) TheoryState)
+applyTheoryCommand proxy st cmd = case checkCommandPreconditions st cmd of
+  (r:rs) -> pure (Left (r :| rs))
+  []     -> case cmd of
+    DeclareVertexStalk vSpec -> do
+      let vid = svVertexId vSpec
+          sh0 = tsSheaf st
+          sh1 = sh0 { sheafVertices = Map.insert vid vSpec (sheafVertices sh0) }
+          defaultGoal = case Map.elems (sigEnv (svSig vSpec)) of
+            (RBScalar rb : _) -> rb
+            _                 -> RBase "v" SortInt PTrue
+          defaultEg = emptyAbductiveEGraph (svContext vSpec) (svSig vSpec) (svBasis vSpec) IntMap.empty (\_ _ -> True)
+          vgs1 = if Map.member vid (tsVertexGraphs st)
+            then tsVertexGraphs st
+            else Map.insert vid (EClassId 0, defaultGoal, defaultEg) (tsVertexGraphs st)
+          axs1 = Map.insertWith (\_ old -> old) vid Map.empty (tsVertexAxioms st)
+      pure $ Right st { tsSheaf = sh1, tsVertexGraphs = vgs1, tsVertexAxioms = axs1 }
+
+    DeclareComponentEdge eSpec ->
+      let sh0 = tsSheaf st
+          sh1 = sh0 { sheafEdges = Map.insert (seEdgeId eSpec) eSpec (sheafEdges sh0) }
+      in pure $ Right st { tsSheaf = sh1 }
+
+    ProposeDPORewriteLaw vid dpoRule ->
+      case Map.lookup vid (tsVertexGraphs st) of
+        Nothing -> pure (Left (MissingVertex vid :| []))
+        Just (rootCid, goalBase, eg) -> do
+          eg' <- liftIO $ applyAbductiveDPORule proxy dpoRule rootCid eg
+          pure $ Right st { tsVertexGraphs = Map.insert vid (rootCid, goalBase, eg') (tsVertexGraphs st) }
+
+    InjectBoundaryWitness vid mdl ->
+      case Map.lookup vid (tsVertexGraphs st) of
+        Nothing -> pure (Left (MissingVertex vid :| []))
+        Just (rootCid, goalBase, eg) ->
+          let models = egWitnessModels eg
+              nextKey = case IntMap.lookupMax models of
+                Nothing     -> 0
+                Just (k, _) -> k + 1
+              eg' = eg { egWitnessModels = IntMap.insert nextKey mdl models }
+          in pure $ Right st { tsVertexGraphs = Map.insert vid (rootCid, goalBase, eg') (tsVertexGraphs st) }
+
+    StrengthenStalkAxiom vid axId ax ->
+      let curAxs = Map.findWithDefault Map.empty vid (tsVertexAxioms st)
+          newAxs = Map.insert axId ax curAxs
+      in pure $ Right (syncVertexAxioms vid newAxs st)
+
+    RetractStalkAxiom vid axId ->
+      let curAxs = Map.findWithDefault Map.empty vid (tsVertexAxioms st)
+          newAxs = Map.delete axId curAxs
+      in pure $ Right (syncVertexAxioms vid newAxs st)
+
+    RemoveVertexStalk vid ->
+      let sh0 = tsSheaf st
+          sh1 = sh0
+            { sheafVertices = Map.delete vid (sheafVertices sh0)
+            , sheafEdges    = Map.filter (\e -> seSourceVert e /= vid && seTargetVert e /= vid) (sheafEdges sh0)
+            }
+      in pure $ Right st
+        { tsSheaf        = sh1
+        , tsVertexGraphs = Map.delete vid (tsVertexGraphs st)
+        , tsVertexAxioms = Map.delete vid (tsVertexAxioms st)
+        }
+
+    AddQualifier vid qPred ->
+      let q = Qualifier ("ax_" <> vid) [("v", SortInt)] qPred
+          addQToEg eg = eg { egBasis = QualifierBasis (Set.insert q (qbQualifiers (egBasis eg))) }
+          addQToVert v = v { svBasis = QualifierBasis (Set.insert q (qbQualifiers (svBasis v))) }
+          sh1 = (tsSheaf st) { sheafVertices = Map.adjust addQToVert vid (sheafVertices (tsSheaf st)) }
+          vgs1 = Map.adjust (\(cid, rb, eg) -> (cid, rb, addQToEg eg)) vid (tsVertexGraphs st)
+      in pure $ Right st { tsSheaf = sh1, tsVertexGraphs = vgs1 }
+
+    SetSaturationFuel fuel ->
+      pure $ Right st { tsSaturationFuel = fuel }
+
+    SaveCheckpoint cpId ->
+      let snap = TheorySnapshot
+            { snapSheaf          = tsSheaf st
+            , snapVertexGraphs   = tsVertexGraphs st
+            , snapVertexAxioms   = tsVertexAxioms st
+            , snapSaturationFuel = tsSaturationFuel st
+            }
+      in pure $ Right st { tsCheckpoints = Map.insert cpId snap (tsCheckpoints st) }
+
+    RollbackToCheckpoint cpId ->
+      case Map.lookup cpId (tsCheckpoints st) of
+        Nothing -> pure (Left (MissingCheckpoint cpId :| []))
+        Just snap -> pure $ Right st
+          { tsSheaf          = snapSheaf snap
+          , tsVertexGraphs   = snapVertexGraphs snap
+          , tsVertexAxioms   = snapVertexAxioms snap
+          , tsSaturationFuel = snapSaturationFuel snap
+          }
+
+-- | Apply a batch of TheoryCommands, accumulating ALL rejections across commands
+-- in a @Seq CommandRejection@ and rolling back atomically if any rejection occurred.
+applyTheoryCommands
+  :: (MonadIO m, LiquidSubHyperdoctrine h)
+  => h
+  -> TheoryState
+  -> [TheoryCommand]
+  -> m (Either (NonEmpty CommandRejection) TheoryState)
+applyTheoryCommands proxy st0 cmds = go st0 Seq.empty cmds
+  where
+    go curSt errs [] = pure $ case NE.nonEmpty (foldr (:) [] errs) of
+      Just neErrs -> Left neErrs
+      Nothing     -> Right curSt
+    go curSt errs (c:cs) = do
+      res <- applyTheoryCommand proxy curSt c
+      case res of
+        Left newErrs -> go curSt (errs <> Seq.fromList (NE.toList newErrs)) cs
+        Right nextSt -> go nextSt errs cs
+
+-- | Executes high-level theory commands, tests sheaf cohomology, applies auto-repaired
+-- row conflicts to state, and synthesizes all vertex stalks when H^1 = 0.
 executeTheoryCommandsAndSynthesize
   :: LiquidSubHyperdoctrine h
   => h
@@ -181,79 +439,66 @@ executeTheoryCommandsAndSynthesize
   -> [TheoryCommand]
   -> IO DeductiveSynthesisOutcome
 executeTheoryCommandsAndSynthesize proxy session sheaf0 vertexGraphs0 cmds = do
-  -- 1. Apply TheoryCommands to Sheaf and E-Graphs
-  (sheaf1, vertexGraphs1) <- foldM applyCommand (sheaf0, vertexGraphs0) cmds
-  -- 2. Check Global Sheaf Cohomology (H0 / H1)
-  cohomRes <- solveSheafCohomology proxy sheaf1 (\_ _ -> Nothing)
-  case cohomRes of
-    ObstructionH1 conflicts -> do
-      -- Filter out conflicts that are auto-repairable via Polytropos row extension
-      let irreducibleForLLM =
-            [ c | c <- conflicts
-            , case conflictResolution c of
-                ArchitecturalContradiction _ -> True
-                AutoRowRepairable _ _        -> False
-            ]
-      if not (null irreducibleForLLM)
-        then pure (EscalateH1ToLLM irreducibleForLLM)
-        else synthesizeAllVertices sheaf1 vertexGraphs1
-    GlobalSectionH0 _globalEdgeSections ->
-      -- 3. H1 == 0: Every vertex stalk synthesizes independently
-      synthesizeAllVertices sheaf1 vertexGraphs1
+  let st0 = initTheoryState sheaf0 vertexGraphs0
+  cmdRes <- applyTheoryCommands proxy st0 cmds
+  case cmdRes of
+    Left errs -> pure (CommandRejected errs)
+    Right st1 -> do
+      cohomRes <- solveSheafCohomology proxy (tsSheaf st1) (\_ _ -> Nothing)
+      case cohomRes of
+        ObstructionH1 conflicts -> do
+          let (repaired, irreducible) = foldr splitConflict ([], []) conflicts
+              st2 = foldr applyAutoRepair st1 repaired
+          case NE.nonEmpty irreducible of
+            Just neIrr -> pure (EscalateH1ToLLM neIrr)
+            Nothing    -> synthesizeAllVertices st2
+        GlobalSectionH0 _globalEdgeSections ->
+          synthesizeAllVertices st1
   where
-    applyCommand (sh, vgs) = \case
-      DeclareVertexStalk vSpec ->
-        pure (sh { sheafVertices = Map.insert (svVertexId vSpec) vSpec (sheafVertices sh) }, vgs)
+    splitConflict c (rep, irr) = case conflictResolution c of
+      ArchitecturalContradiction _ -> (rep, c : irr)
+      AutoRowRepairable _ _        -> (c : rep, irr)
 
-      DeclareComponentEdge eSpec ->
-        pure (sh { sheafEdges = Map.insert (seEdgeId eSpec) eSpec (sheafEdges sh) }, vgs)
+    applyAutoRepair c st = case conflictResolution c of
+      AutoRowRepairable _ _ ->
+        let vid = conflictSource c
+            curAxs = Map.findWithDefault Map.empty vid (tsVertexAxioms st)
+            missing = Set.toList (conflictMissingQuals c)
+            newAxs = foldr (\(idx, p) m -> Map.insert ("auto_repair_" <> conflictEdgeId c <> "_" <> T.pack (show (idx :: Int))) p m) curAxs (zip [0..] missing)
+        in syncVertexAxioms vid newAxs st
+      _ -> st
 
-      StrengthenStalkAxiom vid ax ->
-        let updateV v = v { svSig = (svSig v) { sigPathCond = ax : sigPathCond (svSig v) } }
-        in pure (sh { sheafVertices = Map.adjust updateV vid (sheafVertices sh) }, vgs)
+    synthesizeAllVertices st = do
+      results <- mapM (synthesizeVertexWithAutoMeasure proxy session (tsSaturationFuel st)) (Map.toList (tsVertexGraphs st))
+      let obs = [ VertexObstruction vid reason | (vid, Left reason) <- results ]
+          ok  = [ (vid, term) | (vid, Right term) <- results ]
+      case NE.nonEmpty obs of
+        Just neObs -> pure (SynthesisBlocked neObs)
+        Nothing    -> pure (SynthesizedGlobalProgram (Map.fromList ok))
 
-      ProposeDPORewriteLaw vid dpoRule ->
-        case Map.lookup vid vgs of
-          Nothing -> pure (sh, vgs)
-          Just (rootCid, goalBase, eg) -> do
-            eg' <- applyAbductiveDPORule proxy dpoRule rootCid eg
-            pure (sh, Map.insert vid (rootCid, goalBase, eg') vgs)
-
-      InjectBoundaryWitness vid mdl ->
-        case Map.lookup vid vgs of
-          Nothing -> pure (sh, vgs)
-          Just (rootCid, goalBase, eg) ->
-            let models = egWitnessModels eg
-                nextKey = case IntMap.lookupMax models of
-                  Nothing     -> 0
-                  Just (k, _) -> k + 1
-                eg' = eg { egWitnessModels = IntMap.insert nextKey mdl models }
-            in pure (sh, Map.insert vid (rootCid, goalBase, eg') vgs)
-
-    synthesizeAllVertices _sh vgs = do
-      results <- mapM (synthesizeVertexWithAutoMeasure proxy session) (Map.toList vgs)
-      pure $ SynthesizedGlobalProgram (Map.fromList results)
-
--- | Synthesizes a single vertex using AbductiveEGraph Set-Cover extraction,
--- automatically running `synthesizeSeparator` + basis repair if a Galois collision occurs.
+-- | Synthesizes a single vertex using AbductiveEGraph Set-Cover extraction.
+-- Fails honestly with @Left reason@ instead of fabricating dummy collisions or sentinel TVars.
 synthesizeVertexWithAutoMeasure
   :: h
   -> Z3StreamSession
+  -> Int
   -> (VertexId, (EClassId, RBase, AbductiveEGraph))
-  -> IO (VertexId, SynTerm)
-synthesizeVertexWithAutoMeasure proxy session (vid, (rootCid, goalBase, eg0)) = do
-  let egSaturated = propagateGuardedFrontiers 3 eg0
+  -> IO (VertexId, Either Text SynTerm)
+synthesizeVertexWithAutoMeasure proxy session fuel (vid, (rootCid, goalBase, eg0)) = do
+  let egSaturated = propagateGuardedFrontiers fuel eg0
   mTree <- extractVerifiedDecisionTree proxy session rootCid goalBase egSaturated
   case mTree of
-    Just verifiedTerm -> pure (vid, verifiedTerm)
+    Just verifiedTerm -> pure (vid, Right verifiedTerm)
     Nothing -> do
-      -- GaloisCollision occurred: invent missing separator and repair basis
-      let dummyCollision = GaloisCollision
-            (LiquidModel Map.empty Map.empty Map.empty)
-            (LiquidModel Map.empty Map.empty Map.empty)
-      SeparatorSynthesisResult{..} <- synthesizeSeparator (egSig eg0) dummyCollision
-      let egRepaired = egSaturated
-            { egBasis = QualifierBasis (Set.insert sepQualifier (qbQualifiers (egBasis eg0)))
-            }
-      mTreeRetry <- extractVerifiedDecisionTree proxy session rootCid goalBase egRepaired
-      pure (vid, maybe (TVar ("unresolvable_stalk_" <> vid)) id mTreeRetry)
+      let models = IntMap.elems (egWitnessModels eg0)
+      case models of
+        (m1:m2:_) -> do
+          SeparatorSynthesisResult{..} <- synthesizeSeparator (egSig eg0) (GaloisCollision m1 m2)
+          let egRepaired = egSaturated
+                { egBasis = QualifierBasis (Set.insert sepQualifier (qbQualifiers (egBasis eg0)))
+                }
+          mTreeRetry <- extractVerifiedDecisionTree proxy session rootCid goalBase egRepaired
+          case mTreeRetry of
+            Just t  -> pure (vid, Right t)
+            Nothing -> pure (vid, Left ("No verified decision tree extracted for vertex " <> vid))
+        _ -> pure (vid, Left ("Insufficient witness models to synthesize separator for vertex " <> vid))
