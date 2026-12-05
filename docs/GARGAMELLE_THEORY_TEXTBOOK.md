@@ -535,3 +535,326 @@ type-level Haskell libraries such as `proarrow` (or the unpublished
      command; (b) cellular-sheaf projection of a vertex stalk onto an incident
      edge interface; (c) equipment pullback of a horizontal contract $Q$ along
      vertical edits $(f, g)$.
+
+---
+
+## Chapter 3: Grothendieck Institutions via Categorical Databases and Coherent Logic
+
+Chapters 1 and 2 built a coherent, restriction-guarded `TheoryDriver` backed
+by a virtual equipment of $Q$-weighted $(M, N, K, R)$ spans—yet everything
+still assumed one single fixed logic (`I_Liquid`). Real compiler repositories
+like `frankenstein` are inherently **polyglot**: Haskell core modules,
+algebraic-effect IRs (`OrganIR` / `penelope`), C11 runtime memory code
+(`runtime/kk_runtime.c`), `.cabal` dependency manifests, Shake build rules,
+and Go verification scripts all interact across module boundaries.
+
+Trying to cram a `.cabal` file or a C11 symbol table into `LiquidPred` is a
+category error. Conversely, leaving build manifests and C shims "outside the
+logic" creates blind spots where local formal proofs pass while the final
+binary fails to link.
+
+This chapter resolves both halves of that tension using three interlocking
+constructions:
+1. **Categorical Databases ($C$-sets):** representing structured repository
+   data—including labelled hypergraphs—as functors $\mathcal{C} \to \mathbf{Set}$
+   backed by flat integer-indexed tables (mirroring `pykinos` SoA layouts).
+2. **Regular and Coherent Logic:** the exact logical fragments matching our
+   Chapter 2 Story-1 conjunctive bundles ($\wedge, \exists, =$) and Story-2
+   disjunctive exits ($\bot, \vee$).
+3. **Goguen–Burstall Institutions, Comorphisms, and the Grothendieck
+   Construction $\mathcal{I}^\sharp$:** flattening multiple languages and
+   logics—from `I_Liquid` to `I_EmpiricalContract`—into **one** heterogeneous
+   cellular sheaf.
+
+---
+
+### 3.1 Categorical Databases ($C$-Sets) and Labelled Hypergraphs
+
+#### Schemas as Small Categories, Instances as Functors
+
+In Spivak's *categorical database* framework, a **database schema** is simply
+a small category $\mathcal{C}$:
+- **Objects** of $\mathcal{C}$ are **table names** (entity types).
+- **Arrows** $f : A \to B$ in $\mathcal{C}$ are **foreign-key columns**
+  pointing from table $A$ to table $B$.
+- **Path equations** $g \circ f = h$ are **data-integrity constraints**.
+
+A **database instance** (a **$\mathcal{C}$-set**) is a functor
+$I : \mathcal{C} \to \mathbf{Set}$:
+- For each table $A \in \mathrm{Ob}(\mathcal{C})$, $I(A)$ is a finite set of
+  **row IDs** (e.g., `0, 1, 2, ...` in a dense `pykinos` array).
+- For each foreign-key arrow $f : A \to B$, $I(f) : I(A) \to I(B)$ is a
+  function mapping each row of table $A$ to its referenced row in table $B$.
+
+*Concrete 2-table example (a C runtime symbol schema):*
+
+```text
+   Schema C_Sym:
+[Symbol] --defined_in--> [Unit]
+   |
+   +--linkage--> [Linkage]    (e.g. Global | Static)
+```
+
+An instance $I : \mathcal{C}_{\text{Sym}} \to \mathbf{Set}$ is literally a
+pair of flat tables:
+- `Unit`: `{ 0: "kk_runtime.c", 1: "shim_ghc_prim.c" }`
+- `Symbol`: `{ 0: ("kk_str_concat", defined_in=0, linkage=Global), 1: ("append_impl", defined_in=1, linkage=Static) }`
+
+#### Labelled Hypergraphs Are Just 3-Table $C$-Sets
+
+Chapter 2 noted that Zanasi's free hypergraph categories (`FTerm`) represent
+string diagrams as cospans of labelled directed hypergraphs. As a categorical
+database, a multi-sorted labelled hypergraph is simply a $\mathcal{C}$-set
+over the tiny schema $\mathcal{C}_{\text{Hyp}}$:
+
+```text
+     [InPort] --edge--> [HyperEdge] <--edge-- [OutPort]
+  |                    |                    |
+ node                 op                   node
+  v                    v                    v
+[Node]               [Op]                 [Node]
+  |
+color
+  v
+     [Color]
+```
+
+Every hypergraph homomorphism is just a **natural transformation** between
+$\mathcal{C}_{\text{Hyp}}$-sets—and because every table is a flat array of
+row IDs with integer foreign-key columns, a $\mathcal{C}$-set maps 1-to-1
+onto a **`pykinos` Structure-of-Arrays (SoA)** store with zero pointer chasing.
+
+#### Data Migration: The Adjoint Triple $\Sigma_F \dashv \Delta_F \dashv \Pi_F$
+
+Suppose we have a **schema mapping** (a functor) $F : \mathcal{C} \to \mathcal{D}$
+translating every table and foreign key of schema $\mathcal{C}$ into schema
+$\mathcal{D}$. Every such functor induces **three** canonical data-migration
+functors between instances $\mathbf{Set}^{\mathcal{C}}$ and $\mathbf{Set}^{\mathcal{D}}$:
+
+1. **Pullback / Projection $\Delta_F : \mathbf{Set}^{\mathcal{D}} \to \mathbf{Set}^{\mathcal{C}}$:**
+   Defined simply by precomposition: $(\Delta_F J)(A) = J(F(A))$. Given a
+   large $\mathcal{D}$-database $J$, $\Delta_F(J)$ **forgets** extra tables
+   and columns and extracts the smaller $\mathcal{C}$-view inside it.
+   *(Notice the direction: $F$ goes $\mathcal{C} \to \mathcal{D}$, while
+   $\Delta_F$ pulls models **back** $\mathbf{Set}^{\mathcal{D}} \to \mathbf{Set}^{\mathcal{C}}$!)*
+2. **Left Pushforward $\Sigma_F : \mathbf{Set}^{\mathcal{C}} \to \mathbf{Set}^{\mathcal{D}}$
+   (Left adjoint, $\Sigma_F \dashv \Delta_F$):**
+   Pushes rows forward by taking unions/colimits (in database terms, the
+   **chase** / existential migration: copying rows into $\mathcal{D}$ and
+   generating fresh Skolem IDs for any new target columns not specified by $\mathcal{C}$).
+3. **Right Pushforward $\Pi_F : \mathbf{Set}^{\mathcal{C}} \to \mathbf{Set}^{\mathcal{D}}$
+   (Right adjoint, $\Delta_F \dashv \Pi_F$):**
+   Pushes rows forward by taking joins/limits (universal combinations of
+   matching rows—exact database inner joins!).
+
+Notice how $\Sigma_F \dashv \Delta_F \dashv \Pi_F$ echoes Chapter 2's
+companion/conjoint transport and Cnossen–Lenz–Linskens's 6-functor formalism:
+pullback $\Delta_F$ is contravariant reindexing, while $\Sigma_F$ and $\Pi_F$
+are its existential and universal pushforwards.
+
+---
+
+### 3.2 Regular and Coherent Logic
+
+What language should we use to state constraints ("sentences") over a
+$\mathcal{C}$-set database? Full first-order logic with arbitrary negation
+and universal quantification is neither preserved by schema migrations nor
+necessary for most compiler contracts. Two clean fragments sit right at the
+sweet spot—and match Chapter 2's 3-story stratification directly:
+
+| Logical Fragment | Allowed Connectives | Sequent Shape | Matches in `gargamelle` / `penelope` |
+| :--- | :--- | :--- | :--- |
+| **Regular Logic** | $\top,\ \wedge,\ \exists,\ =$ | $\varphi(\vec{x}) \vdash_{\vec{x}} \exists \vec{y}.\ \psi(\vec{x}, \vec{y})$ | Story 1 ($M$ inputs $\to$ $N$ outputs), database Select-Project-Join queries, uniqueness & foreign-key laws |
+| **Coherent Logic** | Regular + $\bot,\ \vee$ | $\varphi(\vec{x}) \vdash_{\vec{x}} \bigvee_{\ell=1}^{K} \exists \vec{y}_\ell.\ \psi_\ell(\vec{x}, \vec{y}_\ell)$ | Story 2 ($K$ disjunctive exit doors / `BranchCont`), case splits, explicit `NonEmpty` error exits |
+
+#### Concrete Compiler Contracts in Regular & Coherent Logic
+
+1. **Duplicate global C symbol check (Regular + $\bot$, i.e. coherent):**
+   $$\mathrm{Sym}(s_1) \wedge \mathrm{Sym}(s_2) \wedge \mathrm{name}(s_1) = \mathrm{name}(s_2) \wedge \mathrm{isGlobal}(s_1) \wedge \mathrm{isGlobal}(s_2) \;\vdash\; s_1 = s_2$$
+   *(If two rows in the C symbol table share a name and are both non-static
+   globals, they must be the exact same symbol row—otherwise emit a concrete
+   `CoherentCounterexample` naming `(s1, s2)`!)*
+2. **FFI resolution with explicit fallback exit (Coherent, $K = 2$):**
+   $$\mathrm{FFIImport}(i) \;\vdash_i\; (\exists s.\ \mathrm{CExport}(s) \wedge \mathrm{symName}(i) = \mathrm{symName}(s)) \;\vee\; \mathrm{ShimProvided}(i)$$
+   *(Every Haskell FFI import must either resolve to an exported C runtime
+   symbol OR be satisfied by a self-host shim.)*
+
+Crucially, evaluating a coherent sequent against a finite $\mathcal{C}$-set
+is **decidable and constructive**: if the sequent fails, evaluation returns
+the **exact witness assignment** $\vec{x}$ that satisfied the premise $\varphi$
+while failing every disjunct $\psi_\ell$—giving observational adequacy (Ch. 1)
+automatically.
+
+---
+
+### 3.3 Goguen–Burstall Institutions (Seen Through $C$-Sets)
+
+You already know **universal algebra**: a signature $\Sigma$ declares sorts
+and operation names, equations state laws, and algebras interpret them.
+Goguen and Burstall abstracted universal algebra into **institutions** so
+that *any* logical system—Liquid types, separation logic, equational e-graphs,
+or coherent database constraints—obeys one uniform interface.
+
+An **institution** $\mathcal{I} = (\mathbf{Sign}, \mathbf{Sen}, \mathbf{Mod}, \models)$
+consists of four pieces:
+1. **$\mathbf{Sign}$ (category of signatures):** e.g., database schemas
+   $\mathcal{C}$ and schema mappings $F : \mathcal{C} \to \mathcal{D}$.
+2. **$\mathbf{Sen} : \mathbf{Sign} \to \mathbf{Set}$ (covariant sentence
+   functor):** assigns each signature $\Sigma$ its set of sentences
+   (e.g., coherent sequents over $\Sigma$), and each morphism
+   $\sigma : \Sigma \to \Sigma'$ a forward translation
+   $\mathbf{Sen}(\sigma) : \mathbf{Sen}(\Sigma) \to \mathbf{Sen}(\Sigma')$.
+3. **$\mathbf{Mod} : \mathbf{Sign}^{\mathrm{op}} \to \mathbf{Cat}$
+   (contravariant model functor):** assigns each signature $\Sigma$ its
+   category of models (e.g., $\mathbf{Set}^\Sigma$), and each morphism
+   $\sigma : \Sigma \to \Sigma'$ a backward **reduct** functor
+   $\mathbf{Mod}(\sigma) : \mathbf{Mod}(\Sigma') \to \mathbf{Mod}(\Sigma)$
+   (literally our pullback migration $\Delta_\sigma$!).
+4. **$\models_\Sigma \subseteq |\mathbf{Mod}(\Sigma)| \times \mathbf{Sen}(\Sigma)$
+   (satisfaction relation):** tells whether model $M$ satisfies sentence $\varphi$.
+
+#### The Satisfaction Condition ("Truth Is Invariant Under Change of Notation")
+
+For every signature morphism $\sigma : \Sigma \to \Sigma'$, every target
+model $M' \in \mathbf{Mod}(\Sigma')$, and every source sentence
+$\varphi \in \mathbf{Sen}(\Sigma)$:
+
+$$M' \models_{\Sigma'} \mathbf{Sen}(\sigma)(\varphi) \quad\Longleftrightarrow\quad \mathbf{Mod}(\sigma)(M') \models_\Sigma \varphi$$
+
+Read this concretely on a $C$-set database:
+- **Left side:** Translate the query $\varphi$ forward into the bigger schema
+  $\Sigma'$ (renaming tables/columns via $\sigma$) and run it on the full
+  repository database $M'$.
+- **Right side:** Project the full repository database $M'$ backward onto
+  the smaller schema $\Sigma$ via $\Delta_\sigma(M')$ and run the original
+  query $\varphi$ there.
+- **Satisfaction Condition:** Both sides give the **exact same answer** (and
+  matching counterexamples)! That is why local verification inside a small
+  module remains valid when embedded into a larger workspace.
+
+---
+
+### 3.4 Institution Comorphisms and the Grothendieck Institution $\mathcal{I}^\sharp$
+
+A signature morphism $\sigma : \Sigma \to \Sigma'$ stays *inside one
+institution*. How do we connect **two different languages / logics**—for
+example, a Haskell module in `I_Liquid` calling into `runtime/kk_runtime.c`
+in `I_EmpiricalContract`?
+
+#### Institution Comorphisms
+
+An **institution comorphism** $\rho = (\Phi, \alpha, \beta) : \mathcal{I} \to \mathcal{I}'$
+bridges a source institution $\mathcal{I}$ to a target institution $\mathcal{I}'$:
+- **$\Phi : \mathbf{Sign} \to \mathbf{Sign}'$** translates source signatures
+  forward into target signatures (e.g., projecting a Haskell module's FFI
+  signatures into a C symbol-table schema).
+- **$\alpha_\Sigma : \mathbf{Sen}(\Sigma) \to \mathbf{Sen}'(\Phi(\Sigma))$**
+  translates source obligations forward into target sentences.
+- **$\beta_\Sigma : \mathbf{Mod}'(\Phi(\Sigma)) \to \mathbf{Mod}(\Sigma)$**
+  extracts a source-level view from a target model (coming **back**!).
+
+obeying the **Comorphism Satisfaction Condition**:
+$$M' \models'_{\Phi(\Sigma)} \alpha_\Sigma(\varphi) \quad\Longleftrightarrow\quad \beta_\Sigma(M') \models_\Sigma \varphi$$
+
+*(Terminology note: an institution **comorphism** pushes signatures and
+sentences forward $\mathcal{I} \to \mathcal{I}'$ and pulls models back; an
+institution **morphism** goes the opposite way on sentences. Comorphisms are
+the standard workhorse—as in Hets and Diaconescu—for encoding specialized
+logics into target checkers and building Grothendieck institutions.)*
+
+#### The Grothendieck Construction $\mathcal{I}^\sharp$
+
+Given an indexed diagram of institutions $\mathcal{I}_i$ ($i \in \mathbf{Ind}$)
+connected by comorphisms $\rho : \mathcal{I}_i \to \mathcal{I}_j$, the
+**Grothendieck institution $\mathcal{I}^\sharp$** flattens the entire
+polyglot diagram into **one single institution**:
+- **Signatures of $\mathcal{I}^\sharp$:** pairs $(i, \Sigma)$ picking *which*
+  institution $i$ and *which* signature $\Sigma \in \mathbf{Sign}_i$.
+- **Morphisms of $\mathcal{I}^\sharp$:** pairs
+  $(\rho, \sigma) : (i, \Sigma) \to (j, \Sigma')$ combining a comorphism
+  $\rho : \mathcal{I}_i \to \mathcal{I}_j$ with a target signature morphism
+  $\sigma : \Phi_\rho(\Sigma) \to \Sigma'$.
+- **Sentences, Models, and $\models$:** evaluated at index $i$ and
+  transported across $(\rho, \sigma)$ using $\alpha_\rho / \mathbf{Sen}_j(\sigma)$
+  and $\beta_\rho / \mathbf{Mod}_j(\sigma)$.
+
+---
+
+### 3.5 Unifying Formal and "Non-Formal" Files: The 5-Institution Spectrum
+
+Inside $\mathcal{I}^\sharp$, "formal" vs. "non-formal" disappears—replaced
+by a single spectrum of institutions graded by Chapter 2's `WitnessGrade`:
+
+| Institution Index | Covers | Native Models & Sentences | Typical `WitnessGrade` |
+| :--- | :--- | :--- | :--- |
+| **`I_Liquid`** | Pure Haskell / Koka cores | `LiquidModel`, `LiquidPred`, Z3 `QF_AUFLIA` | `SmtValidated` |
+| **`I_Effects`** | `OrganIR`, `penelope` stacks | `polytropos` rows, handler restoration laws | `SmtValidated` |
+| **`I_Ownership`** | Perceus RC, C11 runtime, Rust MIR | Separation / fractional ownership invariants | `SmtValidated` / `FormallyProved` |
+| **`I_Equational`** | `Opt.EGraph`, MLIR lowering | Guarded DPOI / Alive2 refinement rules | `SmtValidated` |
+| **`I_EmpiricalContract`** | `.cabal`, C shims, Shake rules, Go verifiers | **$C$-set symbol/dep databases + Coherent Logic** | `AdroitEmpirical` |
+
+#### Worked Cross-Language $H^1$ Obstruction in `frankenstein`
+
+Place two vertices in a **Grothendieck cellular sheaf** over $\mathcal{I}^\sharp$:
+- Vertex $u$ (`MlirEmit.hs`) lives in **`I_Liquid`**, declaring an FFI call
+  `kk_str_concat` (arity 2).
+- Vertex $v$ (`runtime/kk_runtime.c`) lives in **`I_EmpiricalContract`**,
+  represented as a $C$-set of exported C symbols and arities.
+- Edge $e : u \to v$ carries `liquidToEmpiricalComorphism` projecting $u$'s
+  FFI requirements onto $v$'s `CExport` table.
+
+If `kk_str_concat` is missing from `runtime/kk_runtime.c` (or exported twice
+with conflicting linkage across two C files), evaluating the translated
+coherent sequent fails with a concrete `CoherentCounterexample`—surfacing as
+a genuine **`HeterogeneousH1` obstruction** on edge $e$ with witness grade
+`AdroitEmpirical`. The exact same sheaf driver now governs both Z3 liquid
+refinements and C/Cabal link invariants!
+
+---
+
+### 3.6 Everyday-Word Technical Glossary (Chapter 3 Additions)
+
+| Term | Mathematical Origin | Meaning in `gargamelle` |
+| :--- | :--- | :--- |
+| **$\mathcal{C}$-Set (Categorical Database)** | Spivak / AlgebraicJulia | A functor $\mathcal{C} \to \mathbf{Set}$: flat integer-indexed tables with foreign-key columns (maps 1-to-1 to `pykinos` SoA). |
+| **Pullback Migration ($\Delta_F$)** | Kan extensions / databases | Projecting a target database back along $F : \mathcal{C} \to \mathcal{D}$ via precomposition; acts as the institution **reduct** $\mathbf{Mod}(F)$. |
+| **Pushforward Migrations ($\Sigma_F, \Pi_F$)** | Left/Right Kan extensions | Existential union/chase ($\Sigma_F \dashv \Delta_F$) and universal inner join ($\Delta_F \dashv \Pi_F$). |
+| **Regular / Coherent Logic** | Categorical logic | Regular = $\top, \wedge, \exists, =$ (conjunctive queries); Coherent adds $\bot, \vee$ (disjunctive exits / case splits). |
+| **Institution** | Goguen & Burstall | Abstract logic $(\mathbf{Sign}, \mathbf{Sen}, \mathbf{Mod}, \models)$ satisfying invariance of truth under signature change. |
+| **Reduct ($\mathbf{Mod}(\sigma)$)** | Model theory / institutions | Forgetting extra symbols/tables from a larger model $M'$ to view it as a model of a smaller signature $\Sigma$. |
+| **Comorphism ($\Phi, \alpha, \beta$)** | Institution theory (Hets) | A bridge between two *different* logics translating signatures & sentences forward and pulling models backward. |
+| **Grothendieck Institution ($\mathcal{I}^\sharp$)** | Diaconescu / Mossakowski | Flattening a diagram of institutions and comorphisms into a single heterogeneous institution. |
+
+---
+
+### 3.7 Self-Check Exercises (With Worked Solutions)
+
+1. **Why $\mathbf{Mod}$ is contravariant:** Suppose $\sigma : \Sigma_{\text{Small}} \hookrightarrow \Sigma_{\text{Big}}$
+   adds a new table `BuildFlag` to a database schema. Why does $\mathbf{Mod}(\sigma)$
+   go *backward* from $\mathbf{Mod}(\Sigma_{\text{Big}})$ to $\mathbf{Mod}(\Sigma_{\text{Small}})$?
+   - *Solution:* Given a full database populating all tables of $\Sigma_{\text{Big}}$,
+     you can always **forget** the `BuildFlag` table to get a valid
+     $\Sigma_{\text{Small}}$-database ($\Delta_\sigma$). Going the other way
+     would require inventing rows for `BuildFlag` out of thin air.
+2. **Checking the Satisfaction Condition:** Let $\varphi$ be the coherent
+   sequent "no duplicate global symbol names" in $\Sigma_{\text{Small}}$.
+   If we embed $\Sigma_{\text{Small}}$ into $\Sigma_{\text{Big}}$ (which also
+   tracks `.cabal` flags), what does the Satisfaction Condition guarantee?
+   - *Solution:* Checking translated $\mathbf{Sen}(\sigma)(\varphi)$ on the
+     full repo database $M'$ yields `True` (or the same colliding symbol
+     pair) iff checking $\varphi$ on the projected C-symbol tables
+     $\Delta_\sigma(M')$ yields `True`. Adding unrelated tables can never
+     falsely hide or fabricate a duplicate-symbol violation.
+3. **Regular vs. Coherent:** Why is the duplicate-symbol check expressible
+   in regular logic (with equality), whereas "every FFI import is satisfied
+   by `kk_runtime.c` OR `shim_ghc_prim.c`" needs coherent logic?
+   - *Solution:* Uniqueness ($s_1 = s_2$) uses only $\wedge$ and $=$. Choosing
+     between two alternative providers uses $\vee$ (a $K = 2$ disjunctive
+     exit), which leaves regular logic and enters coherent logic.
+4. **Comorphism direction:** In `liquidToEmpiricalComorphism : I_Liquid -> I_EmpiricalContract`,
+   which direction does an FFI symbol requirement travel, and which direction
+   does the C symbol-table model travel?
+   - *Solution:* Signatures ($\Phi$) and FFI obligations ($\alpha$) travel
+     **forward** from `I_Liquid` to `I_EmpiricalContract`; the extracted
+     empirical symbol view ($\beta$) comes **backward** from
+     `I_EmpiricalContract` to `I_Liquid` to validate the Haskell vertex.

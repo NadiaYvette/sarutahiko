@@ -20,7 +20,8 @@ import qualified Data.IntMap.Strict as IntMap
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVarIO)
 import qualified Data.Map.Strict as Map
 import Gargamelle.Core.Institution.Liquid
-  ( LiquidPred (..)
+  ( LiquidModel (..)
+  , LiquidPred (..)
   , LiquidSig (..)
   , LiquidSigMorphism (..)
   , LiquidSort (..)
@@ -52,6 +53,8 @@ import Gargamelle.Sheaf.LatticeCohomology
   , VertexId
   )
 import qualified Data.List.NonEmpty as NE
+import qualified Gargamelle.Category.CSet as CSet
+import qualified Gargamelle.Core.Institution.Grothendieck as Groth
 import Sarutahiko.Controller.TheoryDriver
   ( DeductiveSynthesisOutcome (..)
   , LiquidSymbolicStep (..)
@@ -141,6 +144,7 @@ tests = testGroup "Sarutahiko Agent Core Test Suite"
       , testProperty "7. SaveCheckpoint and RollbackToCheckpoint restore exact TheoryState" prop_checkpointRollback
       , testProperty "8. Unsynthesizable vertex returns SynthesisBlocked without unresolvable_stalk_" prop_honestSynthesisBlocked
       , testProperty "9. Equipment narrowing produces VirtualSquares and transports vertex contracts" prop_equipmentNarrowingAndTransport
+      , testProperty "10. Grothendieck comorphism edge escalates missing FFI symbol as HeterogeneousH1" prop_heterogeneousH1Escalation
       ]
   , testGroup "Sarutahiko.Orchestrator.CoEvolutionLoop"
       [ testProperty "1. stepCoEvolutionMachine transitions through Wake -> Sheaf -> Completed" prop_coevolution_transitions
@@ -617,6 +621,50 @@ prop_equipmentNarrowingAndTransport = property $ do
   case cmdRes of
     Left _ -> failure
     Right stFinal -> assert (Map.member "v1" (tsVertexContracts stFinal))
+
+prop_heterogeneousH1Escalation :: Property
+prop_heterogeneousH1Escalation = property $ do
+  let unitId = CSet.RowId 1
+      pkgId  = CSet.RowId 1
+      ffiId  = CSet.RowId 1
+      csetMissing = CSet.CSet
+        { CSet.csetRows = Map.fromList
+            [ ("Unit", Set.singleton unitId)
+            , ("CabalPkg", Set.singleton pkgId)
+            , ("FFIImport", Set.singleton ffiId)
+            , ("Symbol", Set.empty)
+            ]
+        , CSet.csetArrows = Map.fromList
+            [ ("sym_unit", Map.empty)
+            , ("ffi_unit", Map.singleton ffiId unitId)
+            , ("unit_pkg", Map.singleton unitId pkgId)
+            ]
+        , CSet.csetAttrs = Map.fromList
+            [ ("sym_name",  Map.empty)
+            , ("sym_arity", Map.empty)
+            , ("ffi_name",  Map.singleton ffiId (CSet.AttrText "kk_missing_fn"))
+            , ("ffi_arity", Map.singleton ffiId (CSet.AttrInt 1))
+            , ("pkg_name",  Map.singleton pkgId (CSet.AttrText "frankenstein"))
+            ]
+        }
+      vLiq = Groth.GrothendieckVertex Groth.InstLiquid
+               (Groth.SigLiquid (LiquidSig Set.empty Map.empty [] Set.empty Map.empty []))
+               (Groth.ModLiquid (LiquidModel Map.empty Map.empty Map.empty))
+               []
+      vEmp = Groth.GrothendieckVertex Groth.InstEmpiricalContract
+               (Groth.SigEmpirical Groth.cRuntimeSymbolSchema)
+               (Groth.ModEmpirical csetMissing)
+               []
+      edge = Groth.GrothendieckEdge "u" "v" Groth.liquidToEmpiricalComorphism [Groth.SenLiquid PTrue]
+      sheaf0 = LiquidCellularSheaf Map.empty Map.empty
+  outcome <- evalIO $ executeTheoryCommandsAndSynthesize Z3Hyperdoctrine Z3StreamSession sheaf0 Map.empty
+    [ DeclareHeterogeneousVertex "u" vLiq
+    , DeclareHeterogeneousVertex "v" vEmp
+    , DeclareComorphismEdge "e_ffi" edge
+    ]
+  case outcome of
+    HeterogeneousH1 obs -> Groth.hoEdgeId (NE.head obs) === "e_ffi"
+    _                   -> failure
 
 
 --------------------------------------------------------------------------------

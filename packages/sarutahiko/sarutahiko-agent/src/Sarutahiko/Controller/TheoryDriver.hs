@@ -60,6 +60,15 @@ import Gargamelle.Category.Equipment
   , restrictContract
   , vId
   )
+import Gargamelle.Core.Institution.Grothendieck
+  ( GrothendieckEdge (..)
+  , GrothendieckSheaf (..)
+  , GrothendieckVertex (..)
+  , HeterogeneousObstruction (..)
+  , SomeSen (..)
+  , checkGrothendieckSheaf
+  , emptyGrothendieckSheaf
+  )
 import Gargamelle.Core.Institution.Liquid
   ( LiquidModel (..)
   , LiquidPred (..)
@@ -92,6 +101,9 @@ import Gargamelle.FOL.LiquidHyperdoctrine
   , Hyperdoctrine (..)
   , LiquidSubHyperdoctrine (..)
   , QualifierBasis (..)
+  )
+import Gargamelle.Logic.Coherent
+  ( CoherentSequent (..)
   )
 import Gargamelle.Sheaf.LatticeCohomology
   ( CohomologyResult (..)
@@ -251,20 +263,22 @@ mkValidSymName raw
     stripped = T.strip raw
 
 data TheorySnapshot = TheorySnapshot
-  { snapSheaf           :: LiquidCellularSheaf
-  , snapVertexGraphs    :: Map VertexId (EClassId, RBase, AbductiveEGraph)
-  , snapVertexAxioms    :: Map VertexId (Map AxiomId LiquidPred)
-  , snapVertexContracts :: Map VertexId (PolyContract WitnessGrade)
-  , snapSaturationFuel  :: Int
+  { snapSheaf            :: LiquidCellularSheaf
+  , snapVertexGraphs     :: Map VertexId (EClassId, RBase, AbductiveEGraph)
+  , snapVertexAxioms     :: Map VertexId (Map AxiomId LiquidPred)
+  , snapVertexContracts  :: Map VertexId (PolyContract WitnessGrade)
+  , snapGrothendieckSheaf :: GrothendieckSheaf
+  , snapSaturationFuel   :: Int
   } deriving stock (Generic)
 
 data TheoryState = TheoryState
-  { tsSheaf           :: LiquidCellularSheaf
-  , tsVertexGraphs    :: Map VertexId (EClassId, RBase, AbductiveEGraph)
-  , tsVertexAxioms    :: Map VertexId (Map AxiomId LiquidPred)
-  , tsVertexContracts :: Map VertexId (PolyContract WitnessGrade)
-  , tsSaturationFuel  :: Int
-  , tsCheckpoints     :: Map CheckpointId TheorySnapshot
+  { tsSheaf            :: LiquidCellularSheaf
+  , tsVertexGraphs     :: Map VertexId (EClassId, RBase, AbductiveEGraph)
+  , tsVertexAxioms     :: Map VertexId (Map AxiomId LiquidPred)
+  , tsVertexContracts  :: Map VertexId (PolyContract WitnessGrade)
+  , tsGrothendieckSheaf :: GrothendieckSheaf
+  , tsSaturationFuel   :: Int
+  , tsCheckpoints      :: Map CheckpointId TheorySnapshot
   } deriving stock (Generic)
 
 initTheoryState
@@ -272,12 +286,13 @@ initTheoryState
   -> Map VertexId (EClassId, RBase, AbductiveEGraph)
   -> TheoryState
 initTheoryState sh vgs = TheoryState
-  { tsSheaf           = sh
-  , tsVertexGraphs    = vgs
-  , tsVertexAxioms    = Map.empty
-  , tsVertexContracts = Map.empty
-  , tsSaturationFuel  = 3
-  , tsCheckpoints     = Map.empty
+  { tsSheaf            = sh
+  , tsVertexGraphs     = vgs
+  , tsVertexAxioms     = Map.empty
+  , tsVertexContracts  = Map.empty
+  , tsGrothendieckSheaf = emptyGrothendieckSheaf
+  , tsSaturationFuel   = 3
+  , tsCheckpoints      = Map.empty
   }
 
 -- | The high-level Theory Command DSL emitted by the LLM.
@@ -293,6 +308,9 @@ data TheoryCommand
   | SetSaturationFuel Int
   | SaveCheckpoint CheckpointId
   | RollbackToCheckpoint CheckpointId
+  | DeclareHeterogeneousVertex VertexId GrothendieckVertex
+  | DeclareComorphismEdge Text GrothendieckEdge
+  | AssertEmpiricalSentence VertexId CoherentSequent
 
 data CommandRejection
   = MissingVertex VertexId
@@ -313,6 +331,7 @@ data VertexObstruction = VertexObstruction
 data DeductiveSynthesisOutcome
   = SynthesizedGlobalProgram (Map VertexId SynTerm)
   | EscalateH1ToLLM (NonEmpty H1QualifierConflict)
+  | HeterogeneousH1 (NonEmpty HeterogeneousObstruction)
   | CommandRejected (NonEmpty CommandRejection)
   | SynthesisBlocked (NonEmpty VertexObstruction)
   deriving stock (Show, Generic)
@@ -377,6 +396,17 @@ checkCommandPreconditions st = \case
       Right _  -> []
   RollbackToCheckpoint cpId ->
     [MissingCheckpoint cpId | not (Map.member cpId (tsCheckpoints st))]
+  DeclareHeterogeneousVertex vid _ ->
+    case mkValidSymName vid of
+      Left inv -> [InvalidSymbolName inv]
+      Right _  -> []
+  DeclareComorphismEdge _ e ->
+    let verts = gsVertices (tsGrothendieckSheaf st)
+        srcErr = [MissingEdgeSource (geSource e) | not (Map.member (geSource e) verts)]
+        tgtErr = [MissingEdgeTarget (geTarget e) | not (Map.member (geTarget e) verts)]
+    in srcErr ++ tgtErr
+  AssertEmpiricalSentence vid _ ->
+    [MissingVertex vid | not (Map.member vid (gsVertices (tsGrothendieckSheaf st)))]
 
 -- | Restriction idempotent: checks all preconditions of a command without mutating state.
 restrictCommand :: Applicative m => TheoryCommand -> TheoryState -> m (Either (NonEmpty CommandRejection) TheoryState)
@@ -469,11 +499,12 @@ applyTheoryCommand proxy st cmd = case checkCommandPreconditions st cmd of
 
     SaveCheckpoint cpId ->
       let snap = TheorySnapshot
-            { snapSheaf           = tsSheaf st
-            , snapVertexGraphs    = tsVertexGraphs st
-            , snapVertexAxioms    = tsVertexAxioms st
-            , snapVertexContracts = tsVertexContracts st
-            , snapSaturationFuel  = tsSaturationFuel st
+            { snapSheaf            = tsSheaf st
+            , snapVertexGraphs     = tsVertexGraphs st
+            , snapVertexAxioms     = tsVertexAxioms st
+            , snapVertexContracts  = tsVertexContracts st
+            , snapGrothendieckSheaf = tsGrothendieckSheaf st
+            , snapSaturationFuel   = tsSaturationFuel st
             }
       in pure $ Right st { tsCheckpoints = Map.insert cpId snap (tsCheckpoints st) }
 
@@ -481,12 +512,29 @@ applyTheoryCommand proxy st cmd = case checkCommandPreconditions st cmd of
       case Map.lookup cpId (tsCheckpoints st) of
         Nothing -> pure (Left (MissingCheckpoint cpId :| []))
         Just snap -> pure $ Right st
-          { tsSheaf           = snapSheaf snap
-          , tsVertexGraphs    = snapVertexGraphs snap
-          , tsVertexAxioms    = snapVertexAxioms snap
-          , tsVertexContracts = snapVertexContracts snap
-          , tsSaturationFuel  = snapSaturationFuel snap
+          { tsSheaf            = snapSheaf snap
+          , tsVertexGraphs     = snapVertexGraphs snap
+          , tsVertexAxioms     = snapVertexAxioms snap
+          , tsVertexContracts  = snapVertexContracts snap
+          , tsGrothendieckSheaf = snapGrothendieckSheaf snap
+          , tsSaturationFuel   = snapSaturationFuel snap
           }
+
+    DeclareHeterogeneousVertex vid gv ->
+      let gs0 = tsGrothendieckSheaf st
+          gs1 = gs0 { gsVertices = Map.insert vid gv (gsVertices gs0) }
+      in pure $ Right st { tsGrothendieckSheaf = gs1 }
+
+    DeclareComorphismEdge eid ge ->
+      let gs0 = tsGrothendieckSheaf st
+          gs1 = gs0 { gsEdges = Map.insert eid ge (gsEdges gs0) }
+      in pure $ Right st { tsGrothendieckSheaf = gs1 }
+
+    AssertEmpiricalSentence vid sq ->
+      let gs0 = tsGrothendieckSheaf st
+          addSen gv = gv { gvSentences = gvSentences gv ++ [SenEmpirical sq] }
+          gs1 = gs0 { gsVertices = Map.adjust addSen vid (gsVertices gs0) }
+      in pure $ Right st { tsGrothendieckSheaf = gs1 }
 
 -- | Apply a batch of TheoryCommands, accumulating ALL rejections across commands
 -- in a @Seq CommandRejection@ and rolling back atomically if any rejection occurred.
@@ -522,17 +570,19 @@ executeTheoryCommandsAndSynthesize proxy session sheaf0 vertexGraphs0 cmds = do
   cmdRes <- applyTheoryCommands proxy st0 cmds
   case cmdRes of
     Left errs -> pure (CommandRejected errs)
-    Right st1 -> do
-      cohomRes <- solveSheafCohomology proxy (tsSheaf st1) (\_ _ -> Nothing)
-      case cohomRes of
-        ObstructionH1 conflicts -> do
-          let (repaired, irreducible) = foldr splitConflict ([], []) conflicts
-              st2 = foldr applyAutoRepair st1 repaired
-          case NE.nonEmpty irreducible of
-            Just neIrr -> pure (EscalateH1ToLLM neIrr)
-            Nothing    -> synthesizeAllVertices st2
-        GlobalSectionH0 _globalEdgeSections ->
-          synthesizeAllVertices st1
+    Right st1 -> case checkGrothendieckSheaf (tsGrothendieckSheaf st1) of
+      Left hetObs -> pure (HeterogeneousH1 hetObs)
+      Right _grade -> do
+        cohomRes <- solveSheafCohomology proxy (tsSheaf st1) (\_ _ -> Nothing)
+        case cohomRes of
+          ObstructionH1 conflicts -> do
+            let (repaired, irreducible) = foldr splitConflict ([], []) conflicts
+                st2 = foldr applyAutoRepair st1 repaired
+            case NE.nonEmpty irreducible of
+              Just neIrr -> pure (EscalateH1ToLLM neIrr)
+              Nothing    -> synthesizeAllVertices st2
+          GlobalSectionH0 _globalEdgeSections ->
+            synthesizeAllVertices st1
   where
     splitConflict c (rep, irr) = case conflictResolution c of
       ArchitecturalContradiction _ -> (rep, c : irr)
