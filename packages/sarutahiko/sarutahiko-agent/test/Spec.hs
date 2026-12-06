@@ -52,6 +52,7 @@ import Gargamelle.Sheaf.LatticeCohomology
   , SheafVertexSpec (..)
   , VertexId
   )
+import Data.IORef (newIORef, readIORef, writeIORef)
 import qualified Data.List.NonEmpty as NE
 import qualified Gargamelle.Category.CSet as CSet
 import qualified Gargamelle.Category.Equipment as Eqp
@@ -59,6 +60,7 @@ import qualified Gargamelle.Category.Poly as Poly
 import qualified Gargamelle.Core.Institution.Grothendieck as Groth
 import qualified Gargamelle.Logic.Coherent as Coh
 import qualified Gargamelle.Sheaf.LatticeCohomology as LC
+import Sarutahiko.Controller.CyberneticLoop
 import Sarutahiko.Controller.TacticFrame
 import Sarutahiko.Controller.TheoryDriver
   ( DeductiveSynthesisOutcome (..)
@@ -151,6 +153,10 @@ tests = testGroup "Sarutahiko Agent Core Test Suite"
       , testProperty "9. Equipment narrowing produces VirtualSquares and transports vertex contracts" prop_equipmentNarrowingAndTransport
       , testProperty "10. Grothendieck comorphism edge escalates missing FFI symbol as HeterogeneousH1" prop_heterogeneousH1Escalation
       , testProperty "11. TacticFrame enforces admissibility, 1-turn macros, TermSketch holes, and MCP manifest" prop_tacticFrameAndMcpManifest
+      , testProperty "12. CyberneticLoop EnvBroken fast-aborts in 0 turns without calling policy" prop_cyberEnvBrokenFastAbort
+      , testProperty "13. CyberneticLoop stall detection escalates repeated identical failure positions" prop_cyberStallDetection
+      , testProperty "14. Omniscient-Oracle Geodesic Diameter benchmarks pass with L <= 6 and replay bisimulation" prop_cyberOracleGeodesicBenchmarks
+      , testProperty "15. Pure Poly.Coalgebra stepCoalgebra rejects inadmissible and advances admissible tactics" prop_pureCyberCoalgebraStep
       ]
   , testGroup "Sarutahiko.Orchestrator.CoEvolutionLoop"
       [ testProperty "1. stepCoEvolutionMachine transitions through Wake -> Sheaf -> Completed" prop_coevolution_transitions
@@ -724,6 +730,151 @@ prop_tacticFrameAndMcpManifest = property $ do
   assert (not ("resolve_h1_by_axiom" `T.isInfixOf` mHet))
   assert ("resolve_h1_by_axiom" `T.isInfixOf` mH1)
   assert (not ("repair_empirical_symbol" `T.isInfixOf` mH1))
+
+prop_cyberEnvBrokenFastAbort :: Property
+prop_cyberEnvBrokenFastAbort = property $ do
+  let st0 = initTheoryState (LiquidCellularSheaf Map.empty Map.empty) Map.empty
+      h1Conflict = LC.H1QualifierConflict "e1" "v1" "v2" (QualifierConj Set.empty) (QualifierConj Set.empty) Set.empty (LC.ArchitecturalContradiction [PFalse])
+      cs0 = initCyberState st0 (Just (EscalateH1ToLLM (h1Conflict NE.:| [])))
+      badCfg = defaultCyberConfig
+        { ccPreflightEnvOk = False
+        , ccPreflightError = Just "Cabal-7107: unknown package polytropos"
+        }
+  calledRef <- evalIO $ newIORef False
+  let policy _ _ = do
+        writeIORef calledRef True
+        pure Nothing
+  res <- evalIO $ runCyberneticLoop Z3Hyperdoctrine badCfg policy cs0
+  called <- evalIO $ readIORef calledRef
+  assert (not called)
+  case res of
+    CyberEscalated (RouteEnvBroken msg) finalSt -> do
+      assert ("Cabal-7107" `T.isInfixOf` msg)
+      csTurnCount finalSt === 0
+    _ -> failure
+
+prop_cyberStallDetection :: Property
+prop_cyberStallDetection = property $ do
+  let st0 = initTheoryState (LiquidCellularSheaf Map.empty Map.empty) Map.empty
+      h1Conflict = LC.H1QualifierConflict "e1" "v1" "v2" (QualifierConj Set.empty) (QualifierConj Set.empty) Set.empty (LC.ArchitecturalContradiction [PFalse])
+      cs0 = initCyberState st0 (Just (EscalateH1ToLLM (h1Conflict NE.:| [])))
+      policy _ _ = pure (Just TacInspectObstructions)
+  res <- evalIO $ runCyberneticLoop Z3Hyperdoctrine defaultCyberConfig policy cs0
+  case res of
+    CyberEscalated (RouteTier1Escalate reason) finalSt -> do
+      assert ("Stall" `T.isInfixOf` reason)
+      csTurnCount finalSt === ccMaxStallRepeats defaultCyberConfig
+    _ -> failure
+
+prop_cyberOracleGeodesicBenchmarks :: Property
+prop_cyberOracleGeodesicBenchmarks = property $ do
+  let stBase = initTheoryState (LiquidCellularSheaf Map.empty Map.empty) Map.empty
+      v1 = mkTestVertex "v1"
+  rDecl <- evalIO $ applyTheoryCommands Z3Hyperdoctrine stBase [DeclareVertexStalk v1]
+  stWithV <- case rDecl of
+    Left _  -> failure
+    Right s -> pure s
+
+  -- (a) H1 Conflict Resolution + Checkpoint Rollback Recovery
+  let h1Conflict = LC.H1QualifierConflict "e1" "v1" "v2" (QualifierConj Set.empty) (QualifierConj Set.empty) Set.empty (LC.ArchitecturalContradiction [PFalse])
+      csH1 = initCyberState stWithV (Just (EscalateH1ToLLM (h1Conflict NE.:| [])))
+      oracleH1 (PosH1Conflict _) _ = pure $ Just (TacResolveH1ByAxiom "cp_h1" "v1" "ax_h1" (PRel Gt (PVar "v") (PIntLit 0)))
+      oracleH1 _ _ = pure Nothing
+  repH1 <- evalIO $ runOracleBenchmark Z3Hyperdoctrine "H1-Resolution" csH1 oracleH1
+  assert (obrSolved repH1)
+  assert (obrGeodesicTurns repH1 <= 2)
+  assert (obrReplayBisimilar repH1)
+
+  -- (b) Polyglot Cross-Language FFI Repair (I_Liquid + I_EmpiricalContract)
+  let unitId = CSet.RowId 1
+      pkgId  = CSet.RowId 1
+      ffiId  = CSet.RowId 1
+      symId  = CSet.RowId 1
+      validCSet = CSet.CSet
+        { CSet.csetRows = Map.fromList
+            [ ("Unit", Set.singleton unitId)
+            , ("CabalPkg", Set.singleton pkgId)
+            , ("FFIImport", Set.singleton ffiId)
+            , ("Symbol", Set.singleton symId)
+            ]
+        , CSet.csetArrows = Map.fromList
+            [ ("sym_unit", Map.singleton symId unitId)
+            , ("ffi_unit", Map.singleton ffiId unitId)
+            , ("unit_pkg", Map.singleton unitId pkgId)
+            ]
+        , CSet.csetAttrs = Map.fromList
+            [ ("sym_name",  Map.singleton symId (CSet.AttrText "kk_str_concat"))
+            , ("sym_arity", Map.singleton symId (CSet.AttrInt 2))
+            , ("ffi_name",  Map.singleton ffiId (CSet.AttrText "kk_str_concat"))
+            , ("ffi_arity", Map.singleton ffiId (CSet.AttrInt 2))
+            , ("pkg_name",  Map.singleton pkgId (CSet.AttrText "frankenstein"))
+            ]
+        }
+      vLiq = Groth.GrothendieckVertex Groth.InstLiquid
+               (Groth.SigLiquid (LiquidSig Set.empty Map.empty [] Set.empty Map.empty []))
+               (Groth.ModLiquid (LiquidModel Map.empty Map.empty Map.empty))
+               []
+      vEmp = Groth.GrothendieckVertex Groth.InstEmpiricalContract
+               (Groth.SigEmpirical Groth.cRuntimeSymbolSchema)
+               (Groth.ModEmpirical validCSet)
+               []
+      edge = Groth.GrothendieckEdge "u" "v" Groth.liquidToEmpiricalComorphism [Groth.SenLiquid PTrue]
+      hetObs = Groth.HeterogeneousObstruction "e_ffi" Groth.InstLiquid Groth.InstEmpiricalContract ("Check FFI" NE.:| []) Eqp.AdroitEmpirical
+  rHet <- evalIO $ applyTheoryCommands Z3Hyperdoctrine stWithV
+    [ DeclareHeterogeneousVertex "u" vLiq
+    , DeclareHeterogeneousVertex "v" vEmp
+    , DeclareComorphismEdge "e_ffi" edge
+    ]
+  stHet <- case rHet of
+    Left _  -> failure
+    Right s -> pure s
+  stepCounter <- evalIO $ newIORef (0 :: Int)
+  let csHet = initCyberState stHet (Just (HeterogeneousH1 (hetObs NE.:| [])))
+      oracleHet (PosHeterogeneousH1 _) _ = do
+        n <- readIORef stepCounter
+        writeIORef stepCounter (n + 1)
+        if n == 0
+          then pure $ Just (TacInspectCSet "v")
+          else pure $ Just (TacRepairEmpiricalSymbol "cp_emp" "v" Groth.allFFIImportsResolvedSeq)
+      oracleHet _ _ = pure Nothing
+  repHet <- evalIO $ runOracleBenchmark Z3Hyperdoctrine "Polyglot-FFI-Repair" csHet oracleHet
+  assert (obrSolved repHet)
+  assert (obrGeodesicTurns repHet <= 3)
+  obrFinalGrade repHet === Eqp.AdroitEmpirical
+  assert (obrReplayBisimilar repHet)
+
+  -- (c) Synthesis Blocked -> TermSketch + Fuel
+  let stLowFuel = stWithV { tsSaturationFuel = 1 }
+      csBlocked = initCyberState stLowFuel (Just (SynthesisBlocked (VertexObstruction "v1" "low fuel" NE.:| [])))
+      sk = SketchHoleNode (SketchHole "h1" SortInt (PRel Gt (PVar "v") (PIntLit 0)))
+  sketchDone <- evalIO $ newIORef False
+  let oracleBlocked (PosSynthesisBlocked _) _ = do
+        done <- readIORef sketchDone
+        if not done
+          then writeIORef sketchDone True >> pure (Just (TacProposeTermSketch "v1" sk))
+          else pure (Just (TacIncreaseFuel 5))
+      oracleBlocked _ _ = pure Nothing
+  repBlocked <- evalIO $ runOracleBenchmark Z3Hyperdoctrine "SynthesisBlocked-Sketch-Fuel" csBlocked oracleBlocked
+  assert (obrSolved repBlocked)
+  assert (obrGeodesicTurns repBlocked <= 3)
+  assert (obrReplayBisimilar repBlocked)
+
+prop_pureCyberCoalgebraStep :: Property
+prop_pureCyberCoalgebraStep = property $ do
+  let st0 = initTheoryState (LiquidCellularSheaf Map.empty Map.empty) Map.empty
+      v1 = mkTestVertex "v1"
+      h1Conflict = LC.H1QualifierConflict "e1" "v1" "v2" (QualifierConj Set.empty) (QualifierConj Set.empty) Set.empty (LC.ArchitecturalContradiction [PFalse])
+      csReady = initCyberState st0 Nothing
+      co = pureCyberCoalgebra (\s _ -> Right s { tsSheaf = (tsSheaf s) { sheafVertices = Map.singleton "v1" v1 } })
+  case Poly.stepCoalgebra tacticFramePoly co csReady (TacResolveH1ByAxiom "cp" "v1" "ax" PTrue) of
+    Left (Poly.InadmissibleDirection _) -> pure ()
+    _ -> failure
+  let csH1 = initCyberState st0 (Just (EscalateH1ToLLM (h1Conflict NE.:| [])))
+  case Poly.stepCoalgebra tacticFramePoly co csH1 (TacResolveH1ByAxiom "cp" "v1" "ax" PTrue) of
+    Right (cs', pos') -> do
+      csTurnCount cs' === 1
+      pos' === PosReady 1 0
+    Left _ -> failure
 
 
 --------------------------------------------------------------------------------
