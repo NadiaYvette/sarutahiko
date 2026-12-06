@@ -58,8 +58,10 @@ library
         sarutahiko-effect-signatures >= 0.1,
         kogaki-core >= 0.1,
         kogaki-wire >= 0.1,
+        stm >= 2.5,
         transformers >= 0.6,
         typed-process >= 0.2.11,
+        unix >= 2.8 && < 2.9,
         yamaarashi
     hs-source-dirs:   src
 

@@ -3,6 +3,7 @@
 module Main (main) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
+import Control.Concurrent.STM (atomically, writeTVar)
 import Control.Exception (SomeException, finally, try)
 import Control.Monad (forM_, unless, when)
 import qualified Data.ByteString.Char8 as BSC
@@ -11,6 +12,8 @@ import Data.List (isInfixOf)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as T
+import qualified Data.Text.IO as TIO
+import Data.Time.Clock (diffUTCTime, getCurrentTime)
 import Hedgehog
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
@@ -24,11 +27,15 @@ import System.Directory
 import System.FilePath ((</>))
 import System.IO (hClose, openTempFile)
 import System.Posix.Files (setFileMode)
+import System.Process.Typed (proc)
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import Test.Tasty
 import Test.Tasty.Hedgehog
 import Yamaarashi.Flow
+import qualified Yamaarashi.Flow.PacketCodec as PacketCodec
+import qualified Yamaarashi.Flow.Process as Proc
 import qualified Yamaarashi.Flow.Router as Router
+import qualified Yamaarashi.Flow.WorkDAG as WorkDAG
 import qualified Data.ByteString.Lazy as BSL
 import qualified Data.Text.Encoding as TE
 import qualified Yamaarashi.Daemon.Control as Ctl
@@ -66,6 +73,10 @@ tests = testGroup "Yamaarashi Flow Scheduler"
   , testProperty "Router catalog-import clears stale http_unavailable_401 on fresh PASS_TOOL" prop_router_clears_stale_401
   , testProperty "Telemetry timeout/error row preserves wall_ms > 0" prop_telemetry_timeout_wall_ms
   , testProperty "Trace classifier distinguishes turn1_http_stall from mcp_tool_friction" prop_trace_classifier
+  , testProperty "Malformed patch (bare @@) returns failure in < 2s without hanging on stdin" prop_malformed_patch_no_hang
+  , testProperty "runBoundedProc kills sleeping child process group on timeout and abort in < 5s" prop_bounded_proc_group_kill
+  , testProperty "Tier-0 admission gate rejects >80 KB prompt in 0 turns with NEEDS_SUBDIVISION and undead state" prop_tier0_oversized_admission
+  , testProperty "WorkDAG abort -> undead blocks downstream, revive -> pending, replace splices [A->B->C] & rejects invalid transitions" prop_workdag_abort_revive_replace
   ]
 
 -- | 3-step pipeline: nodeA -> nodeB -> nodeC
@@ -863,6 +874,194 @@ prop_trace_classifier = property $ do
         ] []
   Router.classifyTraceEntries [stallEntry] === "turn1_http_stall"
   Router.classifyTraceEntries [frictionEntry] === "mcp_tool_friction"
+
+prop_malformed_patch_no_hang :: Property
+prop_malformed_patch_no_hang = withTests 1 $ property $ do
+  evalIO $ do
+    tmpRoot <- getTemporaryDirectory
+    let wtDir = tmpRoot </> "yama-malformed-patch-wt"
+        patchPath = wtDir </> "bad.patch"
+    createDirectoryIfMissing True wtDir
+    flip finally (removeDirectoryRecursive wtDir) $ do
+      t0 <- getCurrentTime
+      abortVar <- Proc.noAbortVar
+      let badDiff = T.unlines
+            [ "--- a/foo.txt"
+            , "+++ b/foo.txt"
+            , "@@"
+            ]
+      res <- Proc.applyDiffSection abortVar wtDir patchPath badDiff
+      t1 <- getCurrentTime
+      let elapsed = realToFrac (diffUTCTime t1 t0) :: Double
+      unless (elapsed < 2.0) $
+        error ("Malformed patch took too long (" ++ show elapsed ++ "s)")
+      case res of
+        Left _  -> pure ()
+        Right r -> error ("Expected Left on malformed patch, got Right: " ++ show r)
+
+prop_bounded_proc_group_kill :: Property
+prop_bounded_proc_group_kill = withTests 1 $ property $ do
+  evalIO $ do
+    -- 1. Timeout kills child process group in < 5s
+    abortVar1 <- Proc.noAbortVar
+    t0 <- getCurrentTime
+    r1 <- Proc.runBoundedProc abortVar1 1 (proc "sh" ["-c", "sleep 60 & wait"])
+    t1 <- getCurrentTime
+    let dt1 = realToFrac (diffUTCTime t1 t0) :: Double
+    unless (dt1 < 5.0) $
+      error ("Timed-out child group cleanup exceeded 5s: " ++ show dt1)
+    case r1 of
+      Proc.ProcTimedOut 1 -> pure ()
+      other               -> error ("Expected ProcTimedOut 1, got: " ++ show other)
+
+    -- 2. Abort signal kills sleeping child process group in < 5s
+    abortVar2 <- Proc.noAbortVar
+    t2 <- getCurrentTime
+    _ <- forkIO $ do
+      threadDelay 150000
+      atomically $ writeTVar abortVar2 (Just "test_abort")
+    r2 <- Proc.runBoundedProc abortVar2 30 (proc "sh" ["-c", "sleep 60 & wait"])
+    t3 <- getCurrentTime
+    let dt2 = realToFrac (diffUTCTime t3 t2) :: Double
+    unless (dt2 < 5.0) $
+      error ("Aborted child group cleanup exceeded 5s: " ++ show dt2)
+    case r2 of
+      Proc.ProcAborted "test_abort" -> pure ()
+      other                         -> error ("Expected ProcAborted test_abort, got: " ++ show other)
+
+prop_tier0_oversized_admission :: Property
+prop_tier0_oversized_admission = withTests 1 $ property $ do
+  evalIO $ withTempRouterDb $ \dbPath -> do
+    let bigPkt = PacketCodec.TaskPacket
+          { PacketCodec.packetId = "PKT-BIG"
+          , PacketCodec.packetTitle = "Big Packet"
+          , PacketCodec.packetDescription = "Oversized packet"
+          , PacketCodec.packetPackages = ["yamaarashi-flow"]
+          , PacketCodec.packetExecutor = "utai"
+          , PacketCodec.packetRequestedExecutor = "utai"
+          , PacketCodec.packetModel = Nothing
+          , PacketCodec.packetSkills = []
+          , PacketCodec.packetMaxTurns = Just 4
+          , PacketCodec.packetRunBudget = Just 600
+          , PacketCodec.packetMaxRepairAttempts = Just 2
+          , PacketCodec.packetAllowMetered = False
+          , PacketCodec.packetSeedFiles = ["a.hs"]
+          , PacketCodec.packetRepo = Just "/tmp/repo"
+          , PacketCodec.packetRawYaml = "{}"
+          , PacketCodec.packetGitStrategy = Nothing
+          , PacketCodec.packetEphemeralPaths = []
+          , PacketCodec.packetSchemaVersion = Nothing
+          , PacketCodec.packetFilePath = Nothing
+          , PacketCodec.packetAttachments = []
+          , PacketCodec.packetVerificationCmds = ["cabal v2-test"]
+          , PacketCodec.packetPriority = 1
+          , PacketCodec.packetPertMostLikely = 1
+          , PacketCodec.packetDependsOn = []
+          , PacketCodec.packetArcId = Just "ARC-BIG"
+          }
+    res <- WorkDAG.enforceTier2Admission dbPath bigPkt "/tmp/repo" "PKT-BIG.dhall" WorkDAG.defaultAdmissionPolicy 90000 1
+    case res of
+      Right () -> error "Expected oversized packet rejection in 0 turns"
+      Left msg -> unless ("NEEDS_SUBDIVISION" `T.isInfixOf` msg) $ error ("Unexpected rejection message: " ++ T.unpack msg)
+    evs <- readTaskEvents dbPath "PKT-BIG"
+    unless (any (\(_, _, et, _) -> et == "NEEDS_SUBDIVISION") evs) $
+      error "Expected NEEDS_SUBDIVISION event in task_events"
+    mRow <- Store.getPacket dbPath "PKT-BIG"
+    case mRow of
+      Just r  -> unless (Store.prState r == Store.StateUndead) $ error ("Expected StateUndead, got " ++ show (Store.prState r))
+      Nothing -> error "Expected PKT-BIG row in packets table"
+
+prop_workdag_abort_revive_replace :: Property
+prop_workdag_abort_revive_replace = withTests 1 $ property $ do
+  evalIO $ withTempRouterDb $ \dbPath -> do
+    WorkDAG.initWorkDagSchema dbPath
+    let mkRec pid st deps = Store.PacketRecord pid "ARC-W" "CAMP-W" "/repo" (T.unpack pid ++ ".dhall") "{}" 1 1 st "Impl" Nothing 0 1 Nothing deps
+    _ <- Store.submitPacket dbPath (mkRec "U" Store.StateCompleted [])
+    _ <- Store.submitPacket dbPath (mkRec "P" Store.StatePending ["U"])
+    _ <- Store.submitPacket dbPath (mkRec "D" Store.StatePending ["P"])
+
+    -- 1. abort P -> undead, downstream D remains blocked
+    abRes <- WorkDAG.abortPacket dbPath "P" (Just "stuck")
+    unless (abRes == Right WorkDAG.AbortMarkedUndead) $ error ("Unexpected abort outcome: " ++ show abRes)
+    ready1 <- Store.nextReadyPackets dbPath
+    when ("D" `elem` map Store.prPacketId ready1 || "P" `elem` map Store.prPacketId ready1) $
+      error ("Expected P and D blocked after abort, got: " ++ show (map Store.prPacketId ready1))
+
+    -- 2. revive P -> restores pending, P is now ready while D still waits for P
+    revRes <- WorkDAG.revivePacket dbPath "P"
+    unless (revRes == Right ()) $ error ("Unexpected revive outcome: " ++ show revRes)
+    ready2 <- Store.nextReadyPackets dbPath
+    unless (map Store.prPacketId ready2 == ["P"]) $
+      error ("Expected only P ready after revive, got: " ++ show (map Store.prPacketId ready2))
+
+    -- Abort again so replace operates from undead, and splice [A -> B -> C]
+    _ <- WorkDAG.abortPacket dbPath "P" (Just "subdivide")
+    let subA = WorkDAG.ReplacementPacket "A" "ARC-W" "CAMP-W" "/repo" "A.dhall" "{}" 1 1 []
+        subB = WorkDAG.ReplacementPacket "B" "ARC-W" "CAMP-W" "/repo" "B.dhall" "{}" 1 1 ["A"]
+        subC = WorkDAG.ReplacementPacket "C" "ARC-W" "CAMP-W" "/repo" "C.dhall" "{}" 1 1 ["B"]
+    repRes <- WorkDAG.replacePacket dbPath "P" [subA, subB, subC]
+    case repRes of
+      Left err -> error ("Expected successful splice, got error: " ++ T.unpack err)
+      Right rr -> do
+        unless (WorkDAG.rrEntryNodes rr == ["A"] && WorkDAG.rrExitNodes rr == ["C"]) $
+          error ("Unexpected boundaries: " ++ show rr)
+
+    mP <- Store.getPacket dbPath "P"
+    case mP of
+      Just p  -> unless (Store.prState p == Store.StateSuperseded && Store.prSupersededBy p == Just "C") $
+        error ("Expected P superseded by C, got: " ++ show p)
+      Nothing -> error "Missing parent P"
+
+    mA <- Store.getPacket dbPath "A"
+    mD <- Store.getPacket dbPath "D"
+    case (mA, mD) of
+      (Just a, Just d) -> do
+        unless (Store.prDeps a == ["U"]) $ error ("Expected A deps == [U], got " ++ show (Store.prDeps a))
+        unless (Store.prDeps d == ["C"]) $ error ("Expected D deps == [C], got " ++ show (Store.prDeps d))
+      _ -> error "Missing spliced nodes A or D"
+
+    -- Reject cyclic replacement and reject replacing/reviving running/completed/superseded packets
+    _ <- Store.submitPacket dbPath (mkRec "RUN" Store.StateRunning ["U"])
+    cycRes <- WorkDAG.replacePacket dbPath "A"
+      [ WorkDAG.ReplacementPacket "X" "ARC-W" "CAMP-W" "/repo" "X.dhall" "{}" 1 1 ["Y"]
+      , WorkDAG.ReplacementPacket "Y" "ARC-W" "CAMP-W" "/repo" "Y.dhall" "{}" 1 1 ["X"]
+      ]
+    case cycRes of
+      Left _  -> pure ()
+      Right _ -> error "Expected cycle rejection for X <-> Y"
+
+    runRep <- WorkDAG.replacePacket dbPath "RUN"
+      [ WorkDAG.ReplacementPacket "Z" "ARC-W" "CAMP-W" "/repo" "Z.dhall" "{}" 1 1 [] ]
+    case runRep of
+      Left _  -> pure ()
+      Right _ -> error "Expected rejection replacing running packet"
+
+    compRev <- WorkDAG.revivePacket dbPath "U"
+    case compRev of
+      Left _  -> pure ()
+      Right _ -> error "Expected rejection reviving completed packet"
+
+    -- Reject replacePacketFromFiles when verificationCmds is empty
+    tmpDir <- getTemporaryDirectory
+    (emptyVerifyDhall, h) <- openTempFile tmpDir "empty-verify.dhall"
+    hClose h
+    let dhallPath = emptyVerifyDhall ++ ".dhall"
+    removeFile emptyVerifyDhall
+    TIO.writeFile dhallPath $ T.unlines
+      [ "{ id = \"SUB-EMPTY\""
+      , ", title = \"Empty verify\""
+      , ", description = \"desc\""
+      , ", packages = [ \"yamaarashi-flow\" ]"
+      , ", dependsOn = [] : List Text"
+      , ", executor = \"auto\""
+      , ", verificationCmds = [] : List Text"
+      , "}"
+      ]
+    emptyCmdRes <- WorkDAG.replacePacketFromFiles dbPath "B" [dhallPath] `finally` removeFile dhallPath
+    case emptyCmdRes of
+      Left _  -> pure ()
+      Right _ -> error "Expected rejection for replacement packet with empty verificationCmds"
+
 
 
 

@@ -4,12 +4,24 @@
 
 module Main (main) where
 
-import Control.Concurrent (forkFinally, newEmptyMVar, putMVar, takeMVar, threadDelay)
-import Control.Exception (SomeException, bracket, throwIO, try)
+import Control.Concurrent
+  ( forkFinally
+  , forkIO
+  , killThread
+  , newEmptyMVar
+  , putMVar
+  , takeMVar
+  , threadDelay
+  , tryPutMVar
+  )
+import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, retry, writeTVar)
+import Control.Exception (Exception, SomeException, bracket, catch, finally, throwIO, try)
 import Control.Monad (filterM, forM, forM_, void, when)
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BSL
 import Data.Int (Int64)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (isPrefixOf, isSuffixOf, sortBy)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
@@ -19,6 +31,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
 import qualified Data.Text.IO as TIO
+import Data.Word (Word64)
 import Text.Read (readMaybe)
 import System.Directory
   ( copyFile
@@ -34,8 +47,11 @@ import System.Directory
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import System.Environment (getArgs, getEnvironment, lookupEnv)
-import System.Exit (exitFailure, exitSuccess)
+import System.Exit (exitFailure, exitSuccess, exitWith)
 import System.FilePath (takeBaseName, takeDirectory, takeFileName, (</>))
+import System.IO (BufferMode (LineBuffering), hSetBuffering, stderr, stdout)
+import System.Posix.Process (getProcessID)
+import System.Posix.Signals (Handler (Catch), installHandler, sigINT, sigTERM)
 import System.Process.Typed
 import System.Timeout (timeout)
 
@@ -58,7 +74,9 @@ import Utai
   , ollamaProfile
   )
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import qualified Yamaarashi.Flow.Process as Proc
 import qualified Yamaarashi.Flow.Router as Router
+import qualified Yamaarashi.Flow.WorkDAG as WorkDAG
 import qualified Yamaarashi.Daemon.Lease as Lease
 import qualified Yamaarashi.Daemon.Store as Store
 import Yamaarashi.Sandbox.Bwrap
@@ -74,7 +92,6 @@ import Yamaarashi.Flow.Ledger
   , aggregateTelemetry
   , decideStaticBypass
   , formatCommitTrailers
-  , initTaskLedger
   , logTaskEvent
   , projectKanban
   , readAllTaskEvents
@@ -161,27 +178,42 @@ data RunOptions = RunOptions
   { roAllowMetered        :: !Bool
   , roAllowStaticOverride :: !Bool
   , roStrictExecutor      :: !Bool
+  , roMaxPromptBytes      :: !(Maybe Int)
+  , roMaxSeeds            :: !(Maybe Int)
+  , roForceOversized      :: !Bool
   } deriving (Show, Eq)
 
 parseRunArgs :: [String] -> Either String (RunOptions, FilePath)
-parseRunArgs = go (RunOptions False False False) Nothing
+parseRunArgs = go (RunOptions False False False Nothing Nothing False) Nothing
   where
     go opts (Just p) [] = Right (opts, p)
     go _    Nothing  [] = Left "Missing packet path"
     go opts mp ("--allow-metered" : rest)         = go opts { roAllowMetered = True } mp rest
     go opts mp ("--allow-static-override" : rest) = go opts { roAllowStaticOverride = True } mp rest
     go opts mp ("--strict-executor" : rest)       = go opts { roStrictExecutor = True } mp rest
+    go opts mp ("--force-oversized" : rest)       = go opts { roForceOversized = True } mp rest
+    go opts mp ("--max-prompt-bytes" : v : rest)  = case readMaybe v of
+      Just n | n > 0 -> go opts { roMaxPromptBytes = Just n } mp rest
+      _              -> Left ("Invalid --max-prompt-bytes value: " ++ v)
+    go opts mp ("--max-seeds" : v : rest)         = case readMaybe v of
+      Just n | n >= 0 -> go opts { roMaxSeeds = Just n } mp rest
+      _               -> Left ("Invalid --max-seeds value: " ++ v)
     go opts Nothing (p : rest) | not ("-" `isPrefixOf` p) = go opts (Just p) rest
     go _    _       (x : _) = Left ("Unexpected argument: " ++ x)
 
 main :: IO ()
 main = do
+  hSetBuffering stdout LineBuffering
+  hSetBuffering stderr LineBuffering
   setLocaleEncoding utf8
   args <- getArgs
   case args of
     ("run" : runArgs) -> case parseRunArgs runArgs of
       Right (opts, packetPath) -> runTaskPacketWithOpts opts packetPath
       Left err -> putStrLn ("Error: " ++ err) >> exitFailure
+    ("abort" : abortArgs)                 -> handleAbortCli abortArgs
+    ("revive" : reviveArgs)               -> handleReviveCli reviveArgs
+    ("replace" : replaceArgs)             -> handleReplaceCli replaceArgs
     ["campaign", "unfold", matrixPath]    -> handleCampaignUnfold matrixPath
     ["campaign", "run", "--allow-metered", matrixPath] -> handleCampaignRun True matrixPath
     ["campaign", "run", matrixPath]       -> handleCampaignRun False matrixPath
@@ -197,7 +229,7 @@ main = do
     ["--help"]                            -> printHelp >> exitSuccess
     ["-h"]                                -> printHelp >> exitSuccess
     _                                     -> do
-      putStrLn "Usage: yamaarashi-exec (run [--allow-metered] [--allow-static-override] [--strict-executor] <path/to/packet.(yaml|dhall)> | campaign (unfold|run [--allow-metered]) <path/to/matrix.dhall> | snapshot <id> [...] | autoheal [<args>] | telemetry [--since <dur>] [--arc <id>] [--repo <name>] [--db <path>] [--json] | kanban [<db-path>])"
+      putStrLn "Usage: yamaarashi-exec (run [--allow-metered] [--max-prompt-bytes N] [--max-seeds N] [--force-oversized] <packet.(yaml|dhall)> | abort <id> [--reason <txt>] [--db <p>] | revive <id> [--db <p>] | replace <id> <sub1.dhall> ... [--db <p>] | campaign ... | snapshot ... | telemetry ... | kanban ...)"
       exitFailure
 
 -- | Display pure ASCII Kanban projection from the SQLite event ledger.
@@ -437,8 +469,13 @@ printHelp = do
   putStrLn "yamaarashi-exec — Standalone Yamaarashi workflow runner"
   putStrLn ""
   putStrLn "Commands:"
-  putStrLn "  run [--allow-metered] <packet.(yaml|dhall)>"
+  putStrLn "  run [--allow-metered] [--max-prompt-bytes N] [--max-seeds N] [--force-oversized] <packet.(yaml|dhall)>"
   putStrLn "                                       Execute a task packet in an isolated worktree (airgapped by default)"
+  putStrLn "  abort <id> [--reason <txt>] [--db <p>]"
+  putStrLn "                                       Mark packet undead (or signal active runner to unwind)"
+  putStrLn "  revive <id> [--db <p>]               Restore an undead or failed packet back to pending"
+  putStrLn "  replace <id> <sub1.dhall> ... [--db <p>]"
+  putStrLn "                                       Atomically splice replacement sub-DAG & mark parent superseded"
   putStrLn "  campaign unfold <matrix.dhall>       Unfold Dhall campaign matrix into concrete Tier-2 packets & PERT schedule"
   putStrLn "  campaign run [--allow-metered] <matrix.dhall>"
   putStrLn "                                       Execute an entire campaign dynamically across parallel independent PERT batches"
@@ -660,6 +697,69 @@ resolveDefaultDbPath Nothing  = do
   case eRoot of
     Right (rootOut, _) -> pure (T.unpack (T.strip (TE.decodeUtf8 (BSC.toStrict rootOut))) </> ".yamaarashi" </> "events.sqlite3")
     Left _ -> pure ".yamaarashi/events.sqlite3"
+
+-- | CLI handler for @yamaarashi-exec abort <id> [--reason <txt>] [--db <p>]@.
+handleAbortCli :: [String] -> IO ()
+handleAbortCli args = case parseAbortArgs args (Nothing, Nothing, Nothing) of
+  Left err -> putStrLn ("Error: " ++ err) >> exitFailure
+  Right (Nothing, _, _) ->
+    putStrLn "Usage: yamaarashi-exec abort <packet-id> [--reason <txt>] [--db <path>]" >> exitFailure
+  Right (Just pId, mReason, mDb) -> do
+    dbPath <- resolveDefaultDbPath mDb
+    res <- WorkDAG.abortPacket dbPath (T.pack pId) (T.pack <$> mReason)
+    case res of
+      Left err -> putStrLn ("Error: " ++ T.unpack err) >> exitFailure
+      Right WorkDAG.AbortMarkedUndead ->
+        putStrLn $ "=== [yamaarashi-exec] Aborted " ++ pId ++ ": transitioned to undead ==="
+      Right (WorkDAG.AbortRunningSignaled mPid) ->
+        putStrLn $ "=== [yamaarashi-exec] Abort requested for running packet " ++ pId ++ " (signaled PID: " ++ show mPid ++ ") ==="
+  where
+    parseAbortArgs [] acc = Right acc
+    parseAbortArgs ("--reason" : r : rest) (p, _, d) = parseAbortArgs rest (p, Just r, d)
+    parseAbortArgs ("--db" : d : rest) (p, r, _)     = parseAbortArgs rest (p, r, Just d)
+    parseAbortArgs (x : rest) (Nothing, r, d)
+      | not ("-" `isPrefixOf` x) = parseAbortArgs rest (Just x, r, d)
+    parseAbortArgs (x : _) _ = Left ("Unexpected argument for abort: " ++ x)
+
+-- | CLI handler for @yamaarashi-exec revive <id> [--db <p>]@.
+handleReviveCli :: [String] -> IO ()
+handleReviveCli args = case parseReviveArgs args (Nothing, Nothing) of
+  Left err -> putStrLn ("Error: " ++ err) >> exitFailure
+  Right (Nothing, _) ->
+    putStrLn "Usage: yamaarashi-exec revive <packet-id> [--db <path>]" >> exitFailure
+  Right (Just pId, mDb) -> do
+    dbPath <- resolveDefaultDbPath mDb
+    res <- WorkDAG.revivePacket dbPath (T.pack pId)
+    case res of
+      Left err -> putStrLn ("Error: " ++ T.unpack err) >> exitFailure
+      Right () -> putStrLn $ "=== [yamaarashi-exec] Revived " ++ pId ++ ": state restored to pending ==="
+  where
+    parseReviveArgs [] acc = Right acc
+    parseReviveArgs ("--db" : d : rest) (p, _) = parseReviveArgs rest (p, Just d)
+    parseReviveArgs (x : rest) (Nothing, d)
+      | not ("-" `isPrefixOf` x) = parseReviveArgs rest (Just x, d)
+    parseReviveArgs (x : _) _ = Left ("Unexpected argument for revive: " ++ x)
+
+-- | CLI handler for @yamaarashi-exec replace <id> <sub1.dhall> [sub2.dhall ...] [--db <p>]@.
+handleReplaceCli :: [String] -> IO ()
+handleReplaceCli args = case parseReplaceArgs args [] Nothing of
+  Left err -> putStrLn ("Error: " ++ err) >> exitFailure
+  Right (posArgs, mDb) -> case posArgs of
+    (parentId : subFiles) | not (null subFiles) -> do
+      dbPath <- resolveDefaultDbPath mDb
+      res <- WorkDAG.replacePacketFromFiles dbPath (T.pack parentId) subFiles
+      case res of
+        Left err -> putStrLn ("Error: " ++ T.unpack err) >> exitFailure
+        Right rr -> do
+          putStrLn $ "=== [yamaarashi-exec] Superseded " ++ parentId ++ " with [" ++ T.unpack (T.intercalate ", " (WorkDAG.rrInserted rr)) ++ "] ==="
+          putStrLn $ "=== [yamaarashi-exec] Entry nodes: [" ++ T.unpack (T.intercalate ", " (WorkDAG.rrEntryNodes rr)) ++ "], Exit nodes: [" ++ T.unpack (T.intercalate ", " (WorkDAG.rrExitNodes rr)) ++ "] ==="
+    _ -> putStrLn "Usage: yamaarashi-exec replace <packet-id> <sub1.dhall> [sub2.dhall ...] [--db <path>]" >> exitFailure
+  where
+    parseReplaceArgs [] pos mDb = Right (reverse pos, mDb)
+    parseReplaceArgs ("--db" : d : rest) pos _ = parseReplaceArgs rest pos (Just d)
+    parseReplaceArgs (x : rest) pos mDb
+      | not ("-" `isPrefixOf` x) = parseReplaceArgs rest (x : pos) mDb
+      | otherwise = Left ("Unexpected option for replace: " ++ x)
 
 handlePoolStatusCli :: [String] -> IO ()
 handlePoolStatusCli args = case parsePoolOpts args (Nothing, Router.NicheSystemsTyped, False) of
@@ -903,10 +1003,33 @@ countDiffLines wtDir = do
       in pure (sum (map parseCols ls))
     _ -> pure 0
 
+newtype AbortSignalException = AbortSignalException Text
+  deriving (Show, Eq)
+instance Exception AbortSignalException
+
+newtype NeedsSubdivisionException = NeedsSubdivisionException Text
+  deriving (Show, Eq)
+instance Exception NeedsSubdivisionException
+
+-- | Runtime execution state shared across watchdogs, LLM turns, and child processes.
+data ExecRuntime = ExecRuntime
+  { rtAbortVar   :: !(TVar (Maybe Text))
+  , rtRepoRoot   :: !FilePath
+  , rtPacketPath :: !FilePath
+  , rtPolicy     :: !WorkDAG.AdmissionPolicy
+  }
+
+throwIfAborted :: ExecRuntime -> IO ()
+throwIfAborted rt = do
+  mAbort <- readTVarIO (rtAbortVar rt)
+  case mAbort of
+    Just reason -> throwIO (AbortSignalException reason)
+    Nothing     -> pure ()
+
 -- | Execute a task packet through an isolated worktree with SQLite event tracking.
 runTaskPacket :: Bool -> FilePath -> IO ()
 runTaskPacket cliAllowMetered path =
-  runTaskPacketWithOpts (RunOptions cliAllowMetered False False) path
+  runTaskPacketWithOpts (RunOptions cliAllowMetered False False Nothing Nothing False) path
 
 runTaskPacketWithOpts :: RunOptions -> FilePath -> IO ()
 runTaskPacketWithOpts opts path = do
@@ -958,8 +1081,22 @@ runTaskPacketWithOpts opts path = do
           ("yamaarashi/task-" ++ tId, "HEAD", True)
       branchName  = worktreeBranch
 
+  mEnvMaxBytes <- lookupEnv "YAMA_MAX_PROMPT_BYTES"
+  mEnvProgSec  <- lookupEnv "YAMA_PROGRESS_TIMEOUT_SEC"
+  let maxPromptBytes = fromMaybe (fromMaybe 81920 (mEnvMaxBytes >>= readMaybe)) (roMaxPromptBytes opts)
+      maxSeeds = fromMaybe 6 (roMaxSeeds opts)
+      admissionPolicy = WorkDAG.AdmissionPolicy
+        { WorkDAG.apMaxPromptBytes = maxPromptBytes
+        , WorkDAG.apMaxSeeds       = maxSeeds
+        , WorkDAG.apForceOversized = roForceOversized opts
+        }
+      wallBudgetSec = maybe 1800 id (packetRunBudget packet)
+      progressTimeoutSec = fromMaybe (600 :: Int) (mEnvProgSec >>= readMaybe)
+
   createDirectoryIfMissing True dbDir
-  initEventDb dbPath
+  WorkDAG.initWorkDagSchema dbPath
+  osPid <- getProcessID
+  WorkDAG.markPacketRunning dbPath packet repoRoot path (fromIntegral osPid)
   logEvent dbPath (packetId packet) "TASK_STARTED" ("Packet loaded from " <> T.pack path)
   if effectiveAllowMetered
     then do
@@ -969,17 +1106,76 @@ runTaskPacketWithOpts opts path = do
       putStrLn "=== [yamaarashi-exec] Quota Firewall: ACTIVE (airgapped from metered APIs) ==="
       logEvent dbPath (packetId packet) "QUOTA_FIREWALL_ACTIVE" "Metered API keys scrubbed; MCP sampling disabled"
 
+  abortVar <- newTVarIO Nothing
+  tStartWallNs <- getMonotonicTimeNSec
+  lastProgressRef <- newIORef (tStartWallNs, "init" :: Text)
+  let runtime = ExecRuntime
+        { rtAbortVar   = abortVar
+        , rtRepoRoot   = repoRoot
+        , rtPacketPath = path
+        , rtPolicy     = admissionPolicy
+        }
+      touchProgress :: Text -> IO ()
+      touchProgress fp = do
+        nowNs <- getMonotonicTimeNSec
+        atomicModifyIORef' lastProgressRef $ \(oldTs, oldFp) ->
+          if fp /= oldFp then ((nowNs, fp), ()) else ((oldTs, oldFp), ())
+      triggerAbort :: Text -> IO ()
+      triggerAbort reason = atomically $ do
+        cur <- readTVar abortVar
+        case cur of
+          Nothing -> writeTVar abortVar (Just reason)
+          Just _  -> pure ()
+
   putStrLn $ "=== [yamaarashi-exec] Task: " ++ T.unpack (packetTitle packet) ++ " (" ++ tId ++ ") ==="
   putStrLn $ "=== [yamaarashi-exec] Provisioning isolated worktree at: " ++ worktreeDir ++ " ==="
 
   -- Clean up any stale worktree
-  _ <- runProcess (setWorkingDir repoRoot (proc "git" ["worktree", "remove", "--force", worktreeDir]))
+  setupAbortVar <- Proc.noAbortVar
+  _ <- Proc.runBoundedProc setupAbortVar 30 (setWorkingDir repoRoot (proc "git" ["worktree", "remove", "--force", worktreeDir]))
   when shouldMergeBack $ do
-    _ <- runProcess (setWorkingDir repoRoot (proc "git" ["branch", "-D", branchName]))
+    _ <- Proc.runBoundedProc setupAbortVar 15 (setWorkingDir repoRoot (proc "git" ["branch", "-D", branchName]))
     pure ()
 
-  let provision = do
-        runProcess_ (setWorkingDir repoRoot (proc "git" ["worktree", "add", "-B", branchName, worktreeDir, baseRef]))
+  let installSigHandlers = do
+        oldInt <- installHandler sigINT (Catch (triggerAbort "signal:SIGINT")) Nothing
+        oldTerm <- installHandler sigTERM (Catch (triggerAbort "signal:SIGTERM")) Nothing
+        pure (oldInt, oldTerm)
+      restoreSigHandlers (oldInt, oldTerm) = do
+        _ <- installHandler sigINT oldInt Nothing
+        _ <- installHandler sigTERM oldTerm Nothing
+        pure ()
+
+      pollWatchdog = do
+        threadDelay 1000000
+        mA <- readTVarIO abortVar
+        case mA of
+          Just _ -> pure ()
+          Nothing -> do
+            mDbAbort <- WorkDAG.checkAbortRequested dbPath (packetId packet)
+            case mDbAbort of
+              Just reason -> triggerAbort reason
+              Nothing -> do
+                nowNs <- getMonotonicTimeNSec
+                (progNs, _) <- readIORef lastProgressRef
+                let wallElapsedNs = nowNs - tStartWallNs
+                    progElapsedNs = nowNs - progNs
+                if wallElapsedNs >= fromIntegral wallBudgetSec * (1000000000 :: Word64)
+                  then triggerAbort ("wall_budget_exceeded:" <> T.pack (show wallBudgetSec) <> "s")
+                  else if progElapsedNs >= fromIntegral progressTimeoutSec * (1000000000 :: Word64)
+                    then triggerAbort ("no_progress_watchdog:" <> T.pack (show progressTimeoutSec) <> "s")
+                    else pollWatchdog
+
+      startWatchdog = forkIO pollWatchdog
+
+      provision = do
+        resAdd <- Proc.runBoundedProc abortVar 30 (setWorkingDir repoRoot (proc "git" ["worktree", "add", "-B", branchName, worktreeDir, baseRef]))
+        case resAdd of
+          Proc.ProcExited ExitSuccess _ _ -> pure ()
+          Proc.ProcAborted r -> throwIO (AbortSignalException r)
+          Proc.ProcTimedOut s -> throwIO (userError ("git worktree add timed out after " ++ show s ++ "s"))
+          Proc.ProcExited (ExitFailure c) outB errB ->
+            throwIO (userError ("git worktree add failed (" ++ show c ++ "): " ++ T.unpack (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outB, "\n", errB])))))
         hasTags <- doesFileExist (repoRoot </> "tags")
         when hasTags $ do
           copyFile (repoRoot </> "tags") (worktreeDir </> "tags")
@@ -1024,186 +1220,227 @@ runTaskPacketWithOpts opts path = do
 
       teardown wtDir = do
         putStrLn $ "=== [yamaarashi-exec] Tearing down worktree: " ++ wtDir ++ " ==="
-        _ <- runProcess (proc "rm" ["-rf", wtDir </> ".ok"])
-        _ <- runProcess (proc "rm" ["-f", wtDir </> "ok.toml"])
-        _ <- runProcess (proc "rm" ["-rf", wtDir </> ".contextful"])
-        _ <- runProcess (proc "rm" ["-f", wtDir </> "dist-newstyle"])
-        _ <- runProcess (proc "rm" ["-f", wtDir </> "donors"])
-        _ <- runProcess (proc "rm" ["-rf", wtDir </> "seeds"])
-        _ <- runProcess (setWorkingDir repoRoot (proc "git" ["worktree", "remove", "--force", wtDir]))
+        cleanAbortVar <- Proc.noAbortVar
+        entriesRes <- try @SomeException (listDirectory wtDir)
+        case entriesRes of
+          Right fs -> forM_ fs $ \f ->
+            when (".utai-" `isPrefixOf` f && ".patch" `isSuffixOf` f) $
+              void (try @SomeException (removeFile (wtDir </> f)))
+          Left _ -> pure ()
+        _ <- Proc.runBoundedProc cleanAbortVar 15 (proc "rm" ["-rf", wtDir </> ".ok"])
+        _ <- Proc.runBoundedProc cleanAbortVar 15 (proc "rm" ["-f", wtDir </> "ok.toml"])
+        _ <- Proc.runBoundedProc cleanAbortVar 15 (proc "rm" ["-rf", wtDir </> ".contextful"])
+        _ <- Proc.runBoundedProc cleanAbortVar 15 (proc "rm" ["-f", wtDir </> "dist-newstyle"])
+        _ <- Proc.runBoundedProc cleanAbortVar 15 (proc "rm" ["-f", wtDir </> "donors"])
+        _ <- Proc.runBoundedProc cleanAbortVar 15 (proc "rm" ["-rf", wtDir </> "seeds"])
+        _ <- Proc.runBoundedProc cleanAbortVar 30 (setWorkingDir repoRoot (proc "git" ["worktree", "remove", "--force", wtDir]))
+        _ <- Proc.runBoundedProc cleanAbortVar 15 (setWorkingDir repoRoot (proc "git" ["worktree", "prune"]))
         when shouldMergeBack $ do
-          _ <- runProcess (setWorkingDir repoRoot (proc "git" ["branch", "-D", branchName]))
+          _ <- Proc.runBoundedProc cleanAbortVar 15 (setWorkingDir repoRoot (proc "git" ["branch", "-D", branchName]))
           pure ()
         logEvent dbPath (packetId packet) "WORKTREE_TEARDOWN" (T.pack wtDir)
 
-  bracket provision teardown $ \wtDir -> do
-    let maxAttempts = maybe 3 id (packetMaxRepairAttempts packet)
-        recordRow attempt meta outcome mReason tStart diffLines = do
-          tEnd <- getMonotonicTimeNSec
-          let wallMs = fromIntegral ((tEnd - tStart) `div` 1000000)
-              row = ExecutorTelemetryRow
-                { etPacketId          = packetId packet
-                , etArcId             = deriveArcId (packetId packet)
-                , etRepoDir           = T.pack repoRoot
-                , etAttempt           = attempt
-                , etRequestedExecutor = packetRequestedExecutor packet
-                , etActualExecutor    = smActualExec meta
-                , etProviderModel     = smProviderModel meta
-                , etExecutionOrigin   = smOrigin meta
-                , etOutcome           = outcome
-                , etFallbackReason    = mReason
-                , etDiffLinesAuthored = diffLines
-                , etRepairCycles      = max 0 (attempt - 1)
-                , etWallMs            = wallMs
-                , etTokensIn          = smTokensIn meta
-                , etTokensOut         = smTokensOut meta
-                }
-          recordExecutorTelemetry dbPath row
-        loop attempt mRepairPrompt = do
-          putStrLn $ "=== [yamaarashi-exec] Execution Cycle " ++ show attempt ++ " of " ++ show maxAttempts ++ " ==="
-          logEvent dbPath (packetId packet) "STEP_STARTED" ("Attempt " <> T.pack (show attempt) <> " started")
-          tStart <- getMonotonicTimeNSec
-          mExecRes <- executeTaskStep opts wtDir packet dbPath mRepairPrompt attempt
-          case mExecRes of
-            Left (stepErr, meta) -> do
-              diffLines <- countDiffLines wtDir
-              let errOutcome =
-                    if "Rate Limit" `T.isInfixOf` stepErr || "429" `T.isInfixOf` stepErr
-                      then OutcomeRateLimited
-                      else OutcomeExecError
-              recordRow attempt meta errOutcome (smFallbackReason meta) tStart diffLines
-              putStrLn $ "=== [yamaarashi-exec] Task step failed on attempt " ++ show attempt ++ ": " ++ T.unpack stepErr
-              logEvent dbPath (packetId packet) "STEP_FAILED" stepErr
-              if attempt < maxAttempts
-                then do
-                  -- Transport/invocation failures produced no model output:
-                  -- retry with the fresh prompt rather than framing the
-                  -- infrastructure error as a repair task.
-                  let noOutput = "invocation failed" `T.isInfixOf` stepErr || "invocation exceeded" `T.isInfixOf` stepErr
-                  if noOutput
-                    then loop (attempt + 1) Nothing
-                    else loop (attempt + 1) (Just (buildRepairPrompt packet stepErr (attempt + 1) maxAttempts))
-                else throwIO (userError $ "Task execution failed after " ++ show maxAttempts ++ " attempts: " ++ T.unpack stepErr)
-            Right meta -> do
-              let actualExec = smActualExec meta
-              logEvent dbPath (packetId packet) "STEP_EXECUTED" ("Modifications applied successfully via " <> actualExec <> " (attempt " <> T.pack (show attempt) <> ")")
-              putStrLn "=== [yamaarashi-exec] Running verification gate ==="
-              logEvent dbPath (packetId packet) "VERIFICATION_STARTED" ("Verification for attempt " <> T.pack (show attempt))
-              vRes <- runVerificationGate wtDir packet
-              diffLines <- countDiffLines wtDir
-              case vRes of
-                Right () -> do
-                  recordRow attempt meta OutcomePass (smFallbackReason meta) tStart diffLines
-                  logEvent dbPath (packetId packet) "VERIFICATION_PASSED" ("All build and audit checks passed on attempt " <> T.pack (show attempt))
-                  pure meta
-                Left verifyErr -> do
-                  recordRow attempt meta OutcomeGateFail (smFallbackReason meta) tStart diffLines
-                  putStrLn $ "=== [yamaarashi-exec] Verification gate failed on attempt " ++ show attempt ++ " ==="
-                  putStrLn (T.unpack verifyErr)
-                  logEvent dbPath (packetId packet) "VERIFICATION_FAILED" verifyErr
+  runOutcome <- bracket installSigHandlers restoreSigHandlers $ \_ ->
+    bracket startWatchdog killThread $ \_ ->
+      bracket provision teardown $ \wtDir -> do
+        let maxAttempts = maybe 3 id (packetMaxRepairAttempts packet)
+            recordRow attempt meta outcome mReason tStart diffLines = do
+              tEnd <- getMonotonicTimeNSec
+              let wallMs = fromIntegral ((tEnd - tStart) `div` 1000000)
+                  row = ExecutorTelemetryRow
+                    { etPacketId          = packetId packet
+                    , etArcId             = deriveArcId (packetId packet)
+                    , etRepoDir           = T.pack repoRoot
+                    , etAttempt           = attempt
+                    , etRequestedExecutor = packetRequestedExecutor packet
+                    , etActualExecutor    = smActualExec meta
+                    , etProviderModel     = smProviderModel meta
+                    , etExecutionOrigin   = smOrigin meta
+                    , etOutcome           = outcome
+                    , etFallbackReason    = mReason
+                    , etDiffLinesAuthored = diffLines
+                    , etRepairCycles      = max 0 (attempt - 1)
+                    , etWallMs            = wallMs
+                    , etTokensIn          = smTokensIn meta
+                    , etTokensOut         = smTokensOut meta
+                    }
+              recordExecutorTelemetry dbPath row
+            loop attempt mRepairPrompt = do
+              throwIfAborted runtime
+              putStrLn $ "=== [yamaarashi-exec] Execution Cycle " ++ show attempt ++ " of " ++ show maxAttempts ++ " ==="
+              logEvent dbPath (packetId packet) "STEP_STARTED" ("Attempt " <> T.pack (show attempt) <> " started")
+              tStart <- getMonotonicTimeNSec
+              mExecRes <- executeTaskStep runtime opts wtDir packet dbPath mRepairPrompt attempt
+              mPostExecAbort <- readTVarIO abortVar
+              case mPostExecAbort of
+                Just r -> do
+                  diffLines <- countDiffLines wtDir
+                  recordRow attempt (mkSimpleMeta (packetExecutor packet) LiveTier2Agent (Just r)) OutcomeAborted (Just r) tStart diffLines
+                  throwIO (AbortSignalException r)
+                Nothing -> pure ()
+              case mExecRes of
+                Left (stepErr, meta) -> do
+                  diffLines <- countDiffLines wtDir
+                  let errOutcome =
+                        if "Rate Limit" `T.isInfixOf` stepErr || "429" `T.isInfixOf` stepErr
+                          then OutcomeRateLimited
+                          else OutcomeExecError
+                  recordRow attempt meta errOutcome (smFallbackReason meta) tStart diffLines
+                  putStrLn $ "=== [yamaarashi-exec] Task step failed on attempt " ++ show attempt ++ ": " ++ T.unpack stepErr
+                  logEvent dbPath (packetId packet) "STEP_FAILED" stepErr
+                  touchProgress ("step_err:" <> T.take 200 stepErr)
                   if attempt < maxAttempts
                     then do
-                      healed <- runAutoHeal wtDir verifyErr
-                      if healed
+                      let noOutput = "invocation failed" `T.isInfixOf` stepErr || "invocation exceeded" `T.isInfixOf` stepErr
+                      if noOutput
+                        then loop (attempt + 1) Nothing
+                        else loop (attempt + 1) (Just (buildRepairPrompt packet stepErr (attempt + 1) maxAttempts))
+                    else throwIO (userError $ "Task execution failed after " ++ show maxAttempts ++ " attempts: " ++ T.unpack stepErr)
+                Right meta -> do
+                  let actualExec = smActualExec meta
+                  touchProgress ("applied:" <> T.pack (show attempt))
+                  logEvent dbPath (packetId packet) "STEP_EXECUTED" ("Modifications applied successfully via " <> actualExec <> " (attempt " <> T.pack (show attempt) <> ")")
+                  putStrLn "=== [yamaarashi-exec] Running verification gate ==="
+                  logEvent dbPath (packetId packet) "VERIFICATION_STARTED" ("Verification for attempt " <> T.pack (show attempt))
+                  vRes <- runVerificationGate runtime wtDir packet
+                  throwIfAborted runtime
+                  diffLines <- countDiffLines wtDir
+                  case vRes of
+                    Right () -> do
+                      recordRow attempt meta OutcomePass (smFallbackReason meta) tStart diffLines
+                      logEvent dbPath (packetId packet) "VERIFICATION_PASSED" ("All build and audit checks passed on attempt " <> T.pack (show attempt))
+                      touchProgress "gate_pass"
+                      pure meta
+                    Left verifyErr -> do
+                      recordRow attempt meta OutcomeGateFail (smFallbackReason meta) tStart diffLines
+                      putStrLn $ "=== [yamaarashi-exec] Verification gate failed on attempt " ++ show attempt ++ " ==="
+                      putStrLn (T.unpack verifyErr)
+                      logEvent dbPath (packetId packet) "VERIFICATION_FAILED" verifyErr
+                      touchProgress ("gate_fail:" <> T.take 200 verifyErr)
+                      if attempt < maxAttempts
                         then do
-                          putStrLn "=== [yamaarashi-exec] Auto-heal applied fixes! Re-verifying gate... ==="
-                          logEvent dbPath (packetId packet) "AUTOHEAL_APPLIED" "Applied mechanical fixes via hls-autoheal"
-                          vRes2 <- runVerificationGate wtDir packet
-                          case vRes2 of
-                            Right () -> do
-                              diffLines2 <- countDiffLines wtDir
-                              recordRow attempt meta OutcomePass (smFallbackReason meta) tStart diffLines2
-                              putStrLn "=== [yamaarashi-exec] Auto-healed verification gate PASSED! ==="
-                              logEvent dbPath (packetId packet) "AUTOHEAL_PASSED" ("Verification succeeded after auto-heal on attempt " <> T.pack (show attempt))
-                              pure meta
-                            Left verifyErr2 -> do
+                          healed <- runAutoHeal wtDir verifyErr
+                          if healed
+                            then do
+                              putStrLn "=== [yamaarashi-exec] Auto-heal applied fixes! Re-verifying gate... ==="
+                              logEvent dbPath (packetId packet) "AUTOHEAL_APPLIED" "Applied mechanical fixes via hls-autoheal"
+                              vRes2 <- runVerificationGate runtime wtDir packet
+                              throwIfAborted runtime
+                              case vRes2 of
+                                Right () -> do
+                                  diffLines2 <- countDiffLines wtDir
+                                  recordRow attempt meta OutcomePass (smFallbackReason meta) tStart diffLines2
+                                  putStrLn "=== [yamaarashi-exec] Auto-healed verification gate PASSED! ==="
+                                  logEvent dbPath (packetId packet) "AUTOHEAL_PASSED" ("Verification succeeded after auto-heal on attempt " <> T.pack (show attempt))
+                                  touchProgress "autoheal_pass"
+                                  pure meta
+                                Left verifyErr2 -> do
+                                  touchProgress ("autoheal_fail:" <> T.take 200 verifyErr2)
+                                  if actualExec `elem` ["script", "yaegi", "go", "inline"]
+                                    then do
+                                      putStrLn $ "=== [yamaarashi-exec] Static script execution failed verification gate even after auto-heal. Terminating retry loop on attempt " ++ show attempt ++ " to prevent redundant recompilations. ==="
+                                      throwIO (userError $ "Task failed verification after " ++ show attempt ++ " attempt(s) (static script has no dynamic repair loop):\n" ++ T.unpack verifyErr2)
+                                    else do
+                                      putStrLn $ "=== [yamaarashi-exec] Verification still failed after auto-heal. Initiating repair cycle (" ++ show (attempt + 1) ++ "/" ++ show maxAttempts ++ ") ==="
+                                      let nextPrompt = buildRepairPrompt packet verifyErr2 (attempt + 1) maxAttempts
+                                      loop (attempt + 1) (Just nextPrompt)
+                            else do
                               if actualExec `elem` ["script", "yaegi", "go", "inline"]
                                 then do
-                                  putStrLn $ "=== [yamaarashi-exec] Static script execution failed verification gate even after auto-heal. Terminating retry loop on attempt " ++ show attempt ++ " to prevent redundant recompilations. ==="
-                                  throwIO (userError $ "Task failed verification after " ++ show attempt ++ " attempt(s) (static script has no dynamic repair loop):\n" ++ T.unpack verifyErr2)
+                                  putStrLn $ "=== [yamaarashi-exec] Static script execution failed verification gate and mechanical auto-heal could not resolve it. Terminating retry loop on attempt " ++ show attempt ++ " to prevent redundant recompilations. ==="
+                                  throwIO (userError $ "Task failed verification after " ++ show attempt ++ " attempt(s) (static script has no dynamic repair loop):\n" ++ T.unpack verifyErr)
                                 else do
-                                  putStrLn $ "=== [yamaarashi-exec] Verification still failed after auto-heal. Initiating repair cycle (" ++ show (attempt + 1) ++ "/" ++ show maxAttempts ++ ") ==="
-                                  let nextPrompt = buildRepairPrompt packet verifyErr2 (attempt + 1) maxAttempts
+                                  putStrLn $ "=== [yamaarashi-exec] Initiating repair cycle (" ++ show (attempt + 1) ++ "/" ++ show maxAttempts ++ ") ==="
+                                  let nextPrompt = buildRepairPrompt packet verifyErr (attempt + 1) maxAttempts
                                   loop (attempt + 1) (Just nextPrompt)
-                        else do
-                          if actualExec `elem` ["script", "yaegi", "go", "inline"]
-                            then do
-                              putStrLn $ "=== [yamaarashi-exec] Static script execution failed verification gate and mechanical auto-heal could not resolve it. Terminating retry loop on attempt " ++ show attempt ++ " to prevent redundant recompilations. ==="
-                              throwIO (userError $ "Task failed verification after " ++ show attempt ++ " attempt(s) (static script has no dynamic repair loop):\n" ++ T.unpack verifyErr)
-                            else do
-                              putStrLn $ "=== [yamaarashi-exec] Initiating repair cycle (" ++ show (attempt + 1) ++ "/" ++ show maxAttempts ++ ") ==="
-                              let nextPrompt = buildRepairPrompt packet verifyErr (attempt + 1) maxAttempts
-                              loop (attempt + 1) (Just nextPrompt)
-                    else throwIO (userError $ "Task failed verification after " ++ show maxAttempts ++ " attempts:\n" ++ T.unpack verifyErr)
+                        else throwIO (userError $ "Task failed verification after " ++ show maxAttempts ++ " attempts:\n" ++ T.unpack verifyErr)
 
-    stepMeta <- loop 1 Nothing
+            executeAndCommit = do
+              stepMeta <- loop 1 Nothing
+              throwIfAborted runtime
 
-    -- Step 2.5: Strip ephemeral paths before commit
-    forM_ (packetEphemeralPaths packet) $ \ePath -> do
-      let fullE = wtDir </> ePath
-      isSymRes <- try @SomeException (pathIsSymbolicLink fullE)
-      let isSym = case isSymRes of Right b -> b; Left _ -> False
-      isDir <- doesDirectoryExist fullE
-      isFile <- doesFileExist fullE
-      if isSym
-        then do
-          _ <- try @SomeException (removeFile fullE)
-          putStrLn $ "=== [yamaarashi-exec] Stripped ephemeral symlink: " ++ ePath ++ " ==="
-        else if isDir
-          then do
-            _ <- try @SomeException (removeDirectoryRecursive fullE)
-            putStrLn $ "=== [yamaarashi-exec] Stripped ephemeral directory: " ++ ePath ++ " ==="
-          else when isFile $ do
-            _ <- try @SomeException (removeFile fullE)
-            putStrLn $ "=== [yamaarashi-exec] Stripped ephemeral file: " ++ ePath ++ " ==="
-      _ <- runProcess (setWorkingDir wtDir (proc "git" ["rm", "-rf", "--ignore-unmatch", ePath]))
-      pure ()
+              -- Step 2.5: Strip ephemeral paths before commit
+              cleanVar <- Proc.noAbortVar
+              forM_ (packetEphemeralPaths packet) $ \ePath -> do
+                let fullE = wtDir </> ePath
+                isSymRes <- try @SomeException (pathIsSymbolicLink fullE)
+                let isSym = case isSymRes of Right b -> b; Left _ -> False
+                isDir <- doesDirectoryExist fullE
+                isFile <- doesFileExist fullE
+                if isSym
+                  then do
+                    _ <- try @SomeException (removeFile fullE)
+                    putStrLn $ "=== [yamaarashi-exec] Stripped ephemeral symlink: " ++ ePath ++ " ==="
+                  else if isDir
+                    then do
+                      _ <- try @SomeException (removeDirectoryRecursive fullE)
+                      putStrLn $ "=== [yamaarashi-exec] Stripped ephemeral directory: " ++ ePath ++ " ==="
+                    else when isFile $ do
+                      _ <- try @SomeException (removeFile fullE)
+                      putStrLn $ "=== [yamaarashi-exec] Stripped ephemeral file: " ++ ePath ++ " ==="
+                _ <- Proc.runBoundedProc cleanVar 15 (setWorkingDir wtDir (proc "git" ["rm", "-rf", "--ignore-unmatch", ePath]))
+                pure ()
 
-    -- Step 3: Git Commit
-    putStrLn "=== [yamaarashi-exec] Creating git commit with attribution trailers ==="
-    commitHash <- createGitCommit wtDir packet stepMeta
-    logEvent dbPath (packetId packet) "COMMIT_CREATED" commitHash
+              -- Step 3: Git Commit
+              putStrLn "=== [yamaarashi-exec] Creating git commit with attribution trailers ==="
+              commitHash <- createGitCommit wtDir packet stepMeta
+              logEvent dbPath (packetId packet) "COMMIT_CREATED" commitHash
 
-    -- Step 4: Fast-forward merge or preserve topic branch
-    if shouldMergeBack
-      then do
-        putStrLn $ "=== [yamaarashi-exec] Merging " ++ branchName ++ " into repository ==="
-        runProcess_ (setWorkingDir repoRoot (proc "git" ["merge", "--ff-only", branchName]))
-        logEvent dbPath (packetId packet) "TASK_COMPLETED" ("Merged commit " <> commitHash)
-      else do
-        putStrLn $ "=== [yamaarashi-exec] Preserved topic branch " ++ branchName ++ " without merging to trunk (upstream authority mode) ==="
-        logEvent dbPath (packetId packet) "TASK_COMPLETED" ("Committed topic branch " <> T.pack branchName <> " at " <> commitHash)
+              -- Step 4: Fast-forward merge or preserve topic branch
+              if shouldMergeBack
+                then do
+                  putStrLn $ "=== [yamaarashi-exec] Merging " ++ branchName ++ " into repository ==="
+                  runProcess_ (setWorkingDir repoRoot (proc "git" ["merge", "--ff-only", branchName]))
+                  logEvent dbPath (packetId packet) "TASK_COMPLETED" ("Merged commit " <> commitHash)
+                else do
+                  putStrLn $ "=== [yamaarashi-exec] Preserved topic branch " ++ branchName ++ " without merging to trunk (upstream authority mode) ==="
+                  logEvent dbPath (packetId packet) "TASK_COMPLETED" ("Committed topic branch " <> T.pack branchName <> " at " <> commitHash)
 
-    vacuumTaskLedger dbPath
-    putStrLn $ "=== [yamaarashi-exec] Compacted task ledger database via VACUUM ==="
+              WorkDAG.markPacketCompleted dbPath (packetId packet)
+              vacuumTaskLedger dbPath
+              putStrLn $ "=== [yamaarashi-exec] Compacted task ledger database via VACUUM ==="
 
-    -- Auto-archive packet file from pending/ to completed/ in plans repo if present
-    pendingDir <- getPendingQueueDir
-    completedDir <- getCompletedQueueDir
-    let pendingDhall = pendingDir </> (tId ++ ".dhall")
-        pendingYaml  = pendingDir </> (tId ++ ".yaml")
-    hasPendDhall <- doesFileExist pendingDhall
-    when hasPendDhall $ do
-      createDirectoryIfMissing True completedDir
-      copyFile pendingDhall (completedDir </> (tId ++ ".dhall"))
-      removeFile pendingDhall
-      putStrLn $ "=== [yamaarashi-exec] Auto-archived " ++ tId ++ ".dhall to " ++ completedDir ++ " ==="
-    hasPendYaml <- doesFileExist pendingYaml
-    when hasPendYaml $ do
-      createDirectoryIfMissing True completedDir
-      copyFile pendingYaml (completedDir </> (tId ++ ".yaml"))
-      removeFile pendingYaml
-      putStrLn $ "=== [yamaarashi-exec] Auto-archived " ++ tId ++ ".yaml to " ++ completedDir ++ " ==="
+              -- Auto-archive packet file from pending/ to completed/ in plans repo if present
+              pendingDir <- getPendingQueueDir
+              completedDir <- getCompletedQueueDir
+              let pendingDhall = pendingDir </> (tId ++ ".dhall")
+                  pendingYaml  = pendingDir </> (tId ++ ".yaml")
+              hasPendDhall <- doesFileExist pendingDhall
+              when hasPendDhall $ do
+                createDirectoryIfMissing True completedDir
+                copyFile pendingDhall (completedDir </> (tId ++ ".dhall"))
+                removeFile pendingDhall
+                putStrLn $ "=== [yamaarashi-exec] Auto-archived " ++ tId ++ ".dhall to " ++ completedDir ++ " ==="
+              hasPendYaml <- doesFileExist pendingYaml
+              when hasPendYaml $ do
+                createDirectoryIfMissing True completedDir
+                copyFile pendingYaml (completedDir </> (tId ++ ".yaml"))
+                removeFile pendingYaml
+                putStrLn $ "=== [yamaarashi-exec] Auto-archived " ++ tId ++ ".yaml to " ++ completedDir ++ " ==="
 
-    -- Record institutional memory in ok memory
-    let memText = "Task " ++ tId ++ " (" ++ T.unpack (packetTitle packet) ++ "): Completed successfully. Merged commit " ++ T.unpack commitHash ++ "."
-    _ <- runProcess (setWorkingDir repoRoot (proc "ok" ["memory", "remember", "--confidence", "high", "--source", "yamaarashi", memText]))
-    putStrLn $ "=== [yamaarashi-exec] Recorded task completion into institutional memory (ok memory) ==="
-    putStrLn $ "=== [yamaarashi-exec] SUCCESS: Task " ++ tId ++ " completed successfully! ==="
+              -- Record institutional memory in ok memory
+              let memText = "Task " ++ tId ++ " (" ++ T.unpack (packetTitle packet) ++ "): Completed successfully. Merged commit " ++ T.unpack commitHash ++ "."
+              _ <- Proc.runBoundedProc cleanVar 15 (setWorkingDir repoRoot (proc "ok" ["memory", "remember", "--confidence", "high", "--source", "yamaarashi", memText]))
+              putStrLn $ "=== [yamaarashi-exec] Recorded task completion into institutional memory (ok memory) ==="
+              putStrLn $ "=== [yamaarashi-exec] SUCCESS: Task " ++ tId ++ " completed successfully! ==="
 
--- | Initialize SQLite event store table.
-initEventDb :: FilePath -> IO ()
-initEventDb = initTaskLedger
+        (Right () <$ executeAndCommit)
+          `catch` (\(NeedsSubdivisionException reason) -> do
+            putStrLn $ "=== [yamaarashi-exec] NEEDS_SUBDIVISION: " ++ T.unpack reason ++ " ==="
+            pure (Left (ExitFailure 3)))
+          `catch` (\(AbortSignalException reason) -> do
+            logEvent dbPath (packetId packet) "ABORT_REQUESTED" reason
+            logEvent dbPath (packetId packet) "TASK_ABORTED" reason
+            WorkDAG.markPacketUndead dbPath (packetId packet) (Just reason)
+            putStrLn $ "=== [yamaarashi-exec] TASK_ABORTED (" ++ T.unpack reason ++ "): marked " ++ tId ++ " as undead ==="
+            pure (Left (ExitFailure 2)))
+          `catch` (\(ex :: SomeException) -> do
+            WorkDAG.markPacketFailed dbPath (packetId packet)
+            throwIO ex)
+
+  case runOutcome of
+    Left exitCode -> exitWith exitCode
+    Right ()      -> pure ()
 
 -- | Record an event into SQLite.
 logEvent :: FilePath -> Text -> Text -> Text -> IO ()
@@ -1212,9 +1449,11 @@ logEvent = logTaskEvent
 
 -- | Execute task actions inside the isolated worktree directory.
 -- Returns Right StepMeta on success, or Left (errorMessage, StepMeta) on failure.
-executeTaskStep :: RunOptions -> FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either (Text, StepMeta) StepMeta)
-executeTaskStep opts wtDir packet dbPath mRepairPrompt attempt = do
+executeTaskStep :: ExecRuntime -> RunOptions -> FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either (Text, StepMeta) StepMeta)
+executeTaskStep rt opts wtDir packet dbPath mRepairPrompt attempt = do
   let tId = packetId packet
+      abortVar = rtAbortVar rt
+      budgetSec = maybe 900 id (packetRunBudget packet)
       wrapSimple exec origin mReason action = do
         res <- action
         pure $ case res of
@@ -1235,57 +1474,57 @@ executeTaskStep opts wtDir packet dbPath mRepairPrompt attempt = do
           reqExec  = packetRequestedExecutor packet
           runStatic reason =
             if goExists
-              then wrapSimple "yaegi" StaticPatchScript (Just reason) (runYaegiStep (packetAllowMetered packet) wtDir customGoScript)
-              else wrapSimple "script" StaticPatchScript (Just reason) (runScriptStep (packetAllowMetered packet) wtDir customShScript)
+              then wrapSimple "yaegi" StaticPatchScript (Just reason) (runYaegiStep abortVar budgetSec (packetAllowMetered packet) wtDir customGoScript)
+              else wrapSimple "script" StaticPatchScript (Just reason) (runScriptStep abortVar budgetSec (packetAllowMetered packet) wtDir customShScript)
       case execMode of
         "script" ->
           if shExists
-            then wrapSimple "script" StaticPatchScript (Just "explicit_script_executor") (runScriptStep (packetAllowMetered packet) wtDir customShScript)
+            then wrapSimple "script" StaticPatchScript (Just "explicit_script_executor") (runScriptStep abortVar budgetSec (packetAllowMetered packet) wtDir customShScript)
             else if goExists
-              then wrapSimple "yaegi" StaticPatchScript (Just "explicit_script_executor") (runYaegiStep (packetAllowMetered packet) wtDir customGoScript)
+              then wrapSimple "yaegi" StaticPatchScript (Just "explicit_script_executor") (runYaegiStep abortVar budgetSec (packetAllowMetered packet) wtDir customGoScript)
               else pure (Left ("Explicit script executor requested, but script missing: " <> T.pack customShScript, mkSimpleMeta "script" StaticPatchScript Nothing))
         "yaegi" ->
           if goExists
-            then wrapSimple "yaegi" StaticPatchScript (Just "explicit_yaegi_executor") (runYaegiStep (packetAllowMetered packet) wtDir customGoScript)
+            then wrapSimple "yaegi" StaticPatchScript (Just "explicit_yaegi_executor") (runYaegiStep abortVar budgetSec (packetAllowMetered packet) wtDir customGoScript)
             else if shExists
-              then wrapSimple "script" StaticPatchScript (Just "explicit_yaegi_executor") (runScriptStep (packetAllowMetered packet) wtDir customShScript)
+              then wrapSimple "script" StaticPatchScript (Just "explicit_yaegi_executor") (runScriptStep abortVar budgetSec (packetAllowMetered packet) wtDir customShScript)
               else pure (Left ("Explicit yaegi executor requested, but script missing: " <> T.pack customGoScript, mkSimpleMeta "yaegi" StaticPatchScript Nothing))
         "go" ->
           if goExists
-            then wrapSimple "yaegi" StaticPatchScript (Just "explicit_go_executor") (runYaegiStep (packetAllowMetered packet) wtDir customGoScript)
+            then wrapSimple "yaegi" StaticPatchScript (Just "explicit_go_executor") (runYaegiStep abortVar budgetSec (packetAllowMetered packet) wtDir customGoScript)
             else if shExists
-              then wrapSimple "script" StaticPatchScript (Just "explicit_go_executor") (runScriptStep (packetAllowMetered packet) wtDir customShScript)
+              then wrapSimple "script" StaticPatchScript (Just "explicit_go_executor") (runScriptStep abortVar budgetSec (packetAllowMetered packet) wtDir customShScript)
               else pure (Left ("Explicit go executor requested, but script missing: " <> T.pack customGoScript, mkSimpleMeta "yaegi" StaticPatchScript Nothing))
         "sarutahiko" ->
           case decideStaticBypass reqExec (shExists || goExists) (roAllowStaticOverride opts) (roStrictExecutor opts) of
             RejectStaticBypass err ->
               pure (Left (err, mkSimpleMeta "sarutahiko" StaticPatchScript (Just "strict_executor_rejected")))
             RunStaticScript reason -> runStatic reason
-            RunLiveAgent -> wrapSimple "sarutahiko" LiveTier2Agent Nothing (runSarutahikoStep wtDir packet dbPath mRepairPrompt attempt)
+            RunLiveAgent -> wrapSimple "sarutahiko" LiveTier2Agent Nothing (runSarutahikoStep rt wtDir packet dbPath mRepairPrompt attempt)
         "utai" ->
           case decideStaticBypass reqExec (shExists || goExists) (roAllowStaticOverride opts) (roStrictExecutor opts) of
             RejectStaticBypass err ->
               pure (Left (err, mkSimpleMeta "utai" StaticPatchScript (Just "strict_executor_rejected")))
             RunStaticScript reason -> runStatic reason
-            RunLiveAgent -> runUtaiStep wtDir packet dbPath mRepairPrompt attempt
+            RunLiveAgent -> runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt
         "hermes" ->
           case decideStaticBypass reqExec (shExists || goExists) (roAllowStaticOverride opts) (roStrictExecutor opts) of
             RejectStaticBypass err ->
               pure (Left (err, mkSimpleMeta "hermes" StaticPatchScript (Just "strict_executor_rejected")))
             RunStaticScript reason -> runStatic reason
-            RunLiveAgent -> wrapSimple "hermes" LiveTier2Agent Nothing (runHermesStep wtDir packet dbPath mRepairPrompt attempt)
+            RunLiveAgent -> wrapSimple "hermes" LiveTier2Agent Nothing (runHermesStep abortVar wtDir packet dbPath mRepairPrompt attempt)
         "agy" ->
           pure (Left ("Executor 'agy' is prohibited (consumer OAuth ToS boundary); use 'utai' with OmniRoute or explicit GEMINI_API_KEY.", mkSimpleMeta "agy" LiveTier2Agent Nothing))
         "auto" ->
           if goExists || shExists
             then runStatic "script_short_circuit"
-            else runUtaiStep wtDir packet dbPath mRepairPrompt attempt
+            else runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt
         other ->
           pure (Left ("Unknown executor: " <> other <> " (expected 'sarutahiko', 'utai', 'hermes', 'script', 'yaegi', 'go', or 'auto')", mkSimpleMeta other LiveTier2Agent Nothing))
 
 -- | Delegate task execution directly to in-tree Sarutahiko autonomous agent core.
-runSarutahikoStep :: FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either Text Text)
-runSarutahikoStep wtDir packet dbPath mRepairPrompt attempt = do
+runSarutahikoStep :: ExecRuntime -> FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either Text Text)
+runSarutahikoStep rt wtDir packet dbPath mRepairPrompt attempt = do
   let tId = packetId packet
       promptContent = case mRepairPrompt of
         Just rp -> rp
@@ -1293,6 +1532,7 @@ runSarutahikoStep wtDir packet dbPath mRepairPrompt attempt = do
       targetModel = case packetModel packet of
         Just m  -> m
         Nothing -> "mistral/codestral-latest"
+      budgetSec = maybe 900 id (packetRunBudget packet)
 
   workerEnv <- buildWorkerEnv (packetAllowMetered packet)
   logEvent dbPath tId "SARUTAHIKO_SPAWNED" ("Sarutahiko autonomous agent core starting turn (attempt " <> T.pack (show attempt) <> ")")
@@ -1303,24 +1543,32 @@ runSarutahikoStep wtDir packet dbPath mRepairPrompt attempt = do
         Just bin -> proc bin ["run", "--live", T.unpack promptContent]
         Nothing  -> proc "cabal" ["v2-run", "sarutahiko-agent:exe:sarutahiko", "--", "run", "--live", T.unpack promptContent]
 
-  (code, outBs, errBs) <- readProcess (setEnv workerEnv (setWorkingDir wtDir cmdProc))
-  let outTxt = TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs]))
-      logDir = takeDirectory dbPath </> "logs"
+  procRes <- Proc.runBoundedProc (rtAbortVar rt) budgetSec (setEnv workerEnv (setWorkingDir wtDir cmdProc))
+  let logDir = takeDirectory dbPath </> "logs"
       attemptSuffix = if attempt > 1 then "-attempt" ++ show attempt else ""
       workerLogFile = logDir </> (T.unpack tId ++ "-sarutahiko" ++ attemptSuffix ++ ".log")
-
   createDirectoryIfMissing True logDir
-  TIO.writeFile workerLogFile outTxt
-
-  case code of
-    ExitSuccess -> do
-      logEvent dbPath tId "SARUTAHIKO_SUCCEEDED" ("Sarutahiko completed turn (" <> T.pack (show (T.length outTxt)) <> " chars output)")
-      putStrLn "=== [yamaarashi-exec] Sarutahiko autonomous agent execution succeeded ==="
-      pure (Right "sarutahiko")
-    ExitFailure c -> do
-      let errMsg = "Sarutahiko execution failed with code " <> T.pack (show c) <> ":\n" <> trimErrorOutput outTxt
+  case procRes of
+    Proc.ProcAborted reason -> do
+      TIO.writeFile workerLogFile ("Aborted: " <> reason)
+      pure (Left ("Aborted: " <> reason))
+    Proc.ProcTimedOut sec -> do
+      let errMsg = "Sarutahiko execution timed out after " <> T.pack (show sec) <> "s"
+      TIO.writeFile workerLogFile errMsg
       logEvent dbPath tId "SARUTAHIKO_FAILED" errMsg
       pure (Left errMsg)
+    Proc.ProcExited code outBs errBs -> do
+      let outTxt = TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs]))
+      TIO.writeFile workerLogFile outTxt
+      case code of
+        ExitSuccess -> do
+          logEvent dbPath tId "SARUTAHIKO_SUCCEEDED" ("Sarutahiko completed turn (" <> T.pack (show (T.length outTxt)) <> " chars output)")
+          putStrLn "=== [yamaarashi-exec] Sarutahiko autonomous agent execution succeeded ==="
+          pure (Right "sarutahiko")
+        ExitFailure c -> do
+          let errMsg = "Sarutahiko execution failed with code " <> T.pack (show c) <> ":\n" <> Proc.trimErrorOutput outTxt
+          logEvent dbPath tId "SARUTAHIKO_FAILED" errMsg
+          pure (Left errMsg)
 
 -- | Direct-connexion protocol for the Utai executor: the model has no file
 -- tools, so it must emit its work as fenced unified-diff blocks which the
@@ -1544,10 +1792,12 @@ profileForCandidate gw modelId = case gw of
       }
 
 -- | Delegate task execution directly to Utai native LLM client with
--- adaptive multi-gateway selection and fail-fast 429/5xx rotation.
-runUtaiStep :: FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either (Text, StepMeta) StepMeta)
-runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
+-- adaptive multi-gateway selection, Tier-0 admission control, abort racing,
+-- and fail-fast 429/5xx rotation.
+runUtaiStep :: ExecRuntime -> FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either (Text, StepMeta) StepMeta)
+runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
   let tId = packetId packet
+      abortVar = rtAbortVar rt
       basePrompt = case mRepairPrompt of
         Just rp -> rp
         Nothing -> buildWorkerPrompt packet
@@ -1556,6 +1806,16 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
       budgetSec = maybe 600 id (packetRunBudget packet)
       niche = Router.inferTaskNiche (packetSkills packet)
       isAirgap = Router.isAirgapPacket (packetSkills packet) (packetId packet) (packetDescription packet)
+      promptBytes = BS.length (TE.encodeUtf8 promptContent)
+      seedCount = length (packetSeedFiles packet)
+
+  when (attempt == 1) $ do
+    adm <- WorkDAG.enforceTier2Admission dbPath packet (rtRepoRoot rt) (rtPacketPath rt) (rtPolicy rt) promptBytes seedCount
+    case adm of
+      Right () -> pure ()
+      Left reason -> do
+        putStrLn $ "=== [yamaarashi-exec] Tier-0 Admission REJECTED " ++ T.unpack tId ++ ": " ++ T.unpack reason ++ " ==="
+        throwIO (NeedsSubdivisionException reason)
 
   candidates <- case packetModel packet of
     Just m -> pure [Router.CatalogCandidate "omniroute" m "omniroute:explicit" 128000 True False "EXPLICIT" 0 0.7 0.7 0.7]
@@ -1566,114 +1826,140 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
   createDirectoryIfMissing True logDir0
   TIO.writeFile (logDir0 </> (T.unpack tId ++ "-utai-attempt" ++ show attempt ++ "-prompt.md")) promptContent
 
-  let dispatchLoop _ [] lastErr = pure (Left (fromMaybe "No eligible utai candidates available" lastErr, "none"))
+  let raceCallWithAbort action = do
+        preAbort <- readTVarIO abortVar
+        case preAbort of
+          Just reason -> pure (Left reason)
+          Nothing -> do
+            resVar <- newEmptyMVar
+            callTid <- forkFinally action $ \case
+              Left ex   -> void (tryPutMVar resVar (Right (Left (T.pack (show ex)), mempty)))
+              Right val -> void (tryPutMVar resVar (Right val))
+            watchTid <- forkIO $ do
+              reason <- atomically $ do
+                mR <- readTVar abortVar
+                case mR of
+                  Just r  -> pure r
+                  Nothing -> retry
+              void (tryPutMVar resVar (Left reason))
+            outcome <- takeMVar resVar `finally` (killThread watchTid >> killThread callTid)
+            pure outcome
+
+      dispatchLoop _ [] lastErr = pure (Left (fromMaybe "No eligible utai candidates available" lastErr, "none"))
       dispatchLoop turnIdx (cand : rest) _ = do
-        let gw = Router.ccGateway cand
-            mid = Router.ccModelId cand
-            dom = Router.ccThrottleDomain cand
-        logEvent dbPath tId "UTAI_SPAWNED" ("Utai querying " <> gw <> "/" <> mid <> " (attempt " <> T.pack (show attempt) <> ")")
-        putStrLn $ "=== [yamaarashi-exec] Querying native Utai client (" ++ T.unpack gw ++ "/" ++ T.unpack mid ++ ", attempt " ++ show attempt ++ ") ==="
-        waitMs <- Router.openrouterPaceWaitMs dbPath dom
-        when (waitMs > 0) $ threadDelay (waitMs * 1000)
-        nowMs <- floor . (* 1000) <$> getPOSIXTime
-        Router.recordRequestDispatch dbPath dom nowMs
-        profile <- profileForCandidate gw mid
-        let req = CompletionReq
-              { reqModel    = mid
-              , reqMessages = [Message RoleUser promptContent]
-              , reqTools    = []
-              , reqOptions  = defaultModelOptions { optMaxTokens = Just 32768 }
-              }
-        tCallStart <- getMonotonicTimeNSec
-        (mRes, meta) <- callOpenAIWithMetaAndTimeout 180 15 profile req
-        tCallEnd <- getMonotonicTimeNSec
-        let callWallMs = max 1 (fromIntegral ((tCallEnd - tCallStart) `div` 1000000))
-        when (meta /= mempty) $ do
-          Store.initDaemonStore dbPath
-          void $ Lease.recordRateLimitMeta dbPath gw (rlRetryAfterSec meta) (rlRemainingReq meta)
-        let recordRateLimitedRow reason = do
-              let row = ExecutorTelemetryRow
-                    { etPacketId          = tId
-                    , etArcId             = fromMaybe "ARC-DEFAULT" (packetArcId packet)
-                    , etRepoDir           = T.pack wtDir
-                    , etAttempt           = attempt
-                    , etRequestedExecutor = packetRequestedExecutor packet
-                    , etActualExecutor    = "utai"
-                    , etProviderModel     = Just (gw <> "/" <> mid)
-                    , etExecutionOrigin   = LiveTier2Agent
-                    , etOutcome           = OutcomeRateLimited
-                    , etFallbackReason    = Just reason
-                    , etDiffLinesAuthored = 0
-                    , etRepairCycles      = attempt - 1
-                    , etWallMs            = callWallMs
-                    , etTokensIn          = Nothing
-                    , etTokensOut         = Nothing
-                    }
-              recordExecutorTelemetry dbPath row
-        case mRes of
-          Right resp | not (T.null (T.strip (respContent resp))) -> do
-            let usage = respUsage resp
-            Router.appendTurnTrace tracePath Router.TurnTraceEntry
-              { Router.tteTurnIdx          = turnIdx
-              , Router.tteGateway          = gw
-              , Router.tteModelId          = mid
-              , Router.tteTurnMs           = callWallMs
-              , Router.ttePromptTokens     = usageInputTokens usage
-              , Router.tteCompletionTokens = usageOutputTokens usage
-              , Router.tteFinishReason     = "completed"
-              , Router.tteToolCalls        = []
-              , Router.tteFilesMutated     = []
-              }
-            pure (Right (gw <> "/" <> mid, resp))
-          Right _ -> do
-            let reason = "fail_empty_200"
-            Router.appendTurnTrace tracePath Router.TurnTraceEntry
-              { Router.tteTurnIdx          = turnIdx
-              , Router.tteGateway          = gw
-              , Router.tteModelId          = mid
-              , Router.tteTurnMs           = callWallMs
-              , Router.ttePromptTokens     = 0
-              , Router.tteCompletionTokens = 0
-              , Router.tteFinishReason     = "rate_limited"
-              , Router.tteToolCalls        = []
-              , Router.tteFilesMutated     = []
-              }
-            Router.recordThrottleEvent dbPath (Router.Level2ModelPool gw mid) 86400 True reason
-            logEvent dbPath tId "UTAI_RATE_LIMITED" ("Empty 200 from " <> gw <> "/" <> mid <> "; rotating")
-            recordRateLimitedRow reason
-            dispatchLoop (turnIdx + 1) rest (Just ("Empty 200 response from " <> gw <> "/" <> mid))
-          Left err -> do
-            case Router.classifyThrottleError gw mid dom (rlHttpStatus meta) err of
-              Just (scope, durSec, isQ, reason) -> do
-                Router.appendTurnTrace tracePath Router.TurnTraceEntry
-                  { Router.tteTurnIdx          = turnIdx
-                  , Router.tteGateway          = gw
-                  , Router.tteModelId          = mid
-                  , Router.tteTurnMs           = callWallMs
-                  , Router.ttePromptTokens     = 0
-                  , Router.tteCompletionTokens = 0
-                  , Router.tteFinishReason     = if "timeout" `T.isInfixOf` reason then "timeout" else "http_error"
-                  , Router.tteToolCalls        = []
-                  , Router.tteFilesMutated     = []
+        mPreAbort <- readTVarIO abortVar
+        case mPreAbort of
+          Just reason -> pure (Left ("Aborted: " <> reason, "aborted"))
+          Nothing -> do
+            let gw = Router.ccGateway cand
+                mid = Router.ccModelId cand
+                dom = Router.ccThrottleDomain cand
+            logEvent dbPath tId "UTAI_SPAWNED" ("Utai querying " <> gw <> "/" <> mid <> " (attempt " <> T.pack (show attempt) <> ")")
+            putStrLn $ "=== [yamaarashi-exec] Querying native Utai client (" ++ T.unpack gw ++ "/" ++ T.unpack mid ++ ", attempt " ++ show attempt ++ ") ==="
+            waitMs <- Router.openrouterPaceWaitMs dbPath dom
+            when (waitMs > 0) $ threadDelay (waitMs * 1000)
+            nowMs <- floor . (* 1000) <$> getPOSIXTime
+            Router.recordRequestDispatch dbPath dom nowMs
+            profile <- profileForCandidate gw mid
+            let req = CompletionReq
+                  { reqModel    = mid
+                  , reqMessages = [Message RoleUser promptContent]
+                  , reqTools    = []
+                  , reqOptions  = defaultModelOptions { optMaxTokens = Just 32768 }
                   }
-                Router.recordThrottleEvent dbPath scope durSec isQ reason
-                logEvent dbPath tId "UTAI_RATE_LIMITED" (reason <> " on " <> gw <> "/" <> mid <> "; rotating immediately")
-                putStrLn $ "=== [yamaarashi-exec] Fail-fast rotation (" ++ T.unpack reason ++ ") away from " ++ T.unpack gw ++ "/" ++ T.unpack mid ++ " ==="
-                recordRateLimitedRow reason
-                dispatchLoop (turnIdx + 1) rest (Just err)
-              Nothing -> do
-                Router.appendTurnTrace tracePath Router.TurnTraceEntry
-                  { Router.tteTurnIdx          = turnIdx
-                  , Router.tteGateway          = gw
-                  , Router.tteModelId          = mid
-                  , Router.tteTurnMs           = callWallMs
-                  , Router.ttePromptTokens     = 0
-                  , Router.tteCompletionTokens = 0
-                  , Router.tteFinishReason     = "http_error"
-                  , Router.tteToolCalls        = []
-                  , Router.tteFilesMutated     = []
-                  }
-                pure (Left (err, gw <> "/" <> mid))
+            tCallStart <- getMonotonicTimeNSec
+            raced <- raceCallWithAbort (callOpenAIWithMetaAndTimeout 180 15 profile req)
+            case raced of
+              Left abortReason -> pure (Left ("Aborted: " <> abortReason, "aborted"))
+              Right (mRes, meta) -> do
+                tCallEnd <- getMonotonicTimeNSec
+                let callWallMs = max 1 (fromIntegral ((tCallEnd - tCallStart) `div` 1000000))
+                when (meta /= mempty) $ do
+                  Store.initDaemonStore dbPath
+                  void $ Lease.recordRateLimitMeta dbPath gw (rlRetryAfterSec meta) (rlRemainingReq meta)
+                let recordRateLimitedRow reason = do
+                      let row = ExecutorTelemetryRow
+                            { etPacketId          = tId
+                            , etArcId             = fromMaybe "ARC-DEFAULT" (packetArcId packet)
+                            , etRepoDir           = T.pack wtDir
+                            , etAttempt           = attempt
+                            , etRequestedExecutor = packetRequestedExecutor packet
+                            , etActualExecutor    = "utai"
+                            , etProviderModel     = Just (gw <> "/" <> mid)
+                            , etExecutionOrigin   = LiveTier2Agent
+                            , etOutcome           = OutcomeRateLimited
+                            , etFallbackReason    = Just reason
+                            , etDiffLinesAuthored = 0
+                            , etRepairCycles      = attempt - 1
+                            , etWallMs            = callWallMs
+                            , etTokensIn          = Nothing
+                            , etTokensOut         = Nothing
+                            }
+                      recordExecutorTelemetry dbPath row
+                case mRes of
+                  Right resp | not (T.null (T.strip (respContent resp))) -> do
+                    let usage = respUsage resp
+                    Router.appendTurnTrace tracePath Router.TurnTraceEntry
+                      { Router.tteTurnIdx          = turnIdx
+                      , Router.tteGateway          = gw
+                      , Router.tteModelId          = mid
+                      , Router.tteTurnMs           = callWallMs
+                      , Router.ttePromptTokens     = usageInputTokens usage
+                      , Router.tteCompletionTokens = usageOutputTokens usage
+                      , Router.tteFinishReason     = "completed"
+                      , Router.tteToolCalls        = []
+                      , Router.tteFilesMutated     = []
+                      }
+                    pure (Right (gw <> "/" <> mid, resp))
+                  Right _ -> do
+                    let reason = "fail_empty_200"
+                    Router.appendTurnTrace tracePath Router.TurnTraceEntry
+                      { Router.tteTurnIdx          = turnIdx
+                      , Router.tteGateway          = gw
+                      , Router.tteModelId          = mid
+                      , Router.tteTurnMs           = callWallMs
+                      , Router.ttePromptTokens     = 0
+                      , Router.tteCompletionTokens = 0
+                      , Router.tteFinishReason     = "rate_limited"
+                      , Router.tteToolCalls        = []
+                      , Router.tteFilesMutated     = []
+                      }
+                    Router.recordThrottleEvent dbPath (Router.Level2ModelPool gw mid) 86400 True reason
+                    logEvent dbPath tId "UTAI_RATE_LIMITED" ("Empty 200 from " <> gw <> "/" <> mid <> "; rotating")
+                    recordRateLimitedRow reason
+                    dispatchLoop (turnIdx + 1) rest (Just ("Empty 200 response from " <> gw <> "/" <> mid))
+                  Left err -> do
+                    case Router.classifyThrottleError gw mid dom (rlHttpStatus meta) err of
+                      Just (scope, durSec, isQ, reason) -> do
+                        Router.appendTurnTrace tracePath Router.TurnTraceEntry
+                          { Router.tteTurnIdx          = turnIdx
+                          , Router.tteGateway          = gw
+                          , Router.tteModelId          = mid
+                          , Router.tteTurnMs           = callWallMs
+                          , Router.ttePromptTokens     = 0
+                          , Router.tteCompletionTokens = 0
+                          , Router.tteFinishReason     = if "timeout" `T.isInfixOf` reason then "timeout" else "http_error"
+                          , Router.tteToolCalls        = []
+                          , Router.tteFilesMutated     = []
+                          }
+                        Router.recordThrottleEvent dbPath scope durSec isQ reason
+                        logEvent dbPath tId "UTAI_RATE_LIMITED" (reason <> " on " <> gw <> "/" <> mid <> "; rotating immediately")
+                        putStrLn $ "=== [yamaarashi-exec] Fail-fast rotation (" ++ T.unpack reason ++ ") away from " ++ T.unpack gw ++ "/" ++ T.unpack mid ++ " ==="
+                        recordRateLimitedRow reason
+                        dispatchLoop (turnIdx + 1) rest (Just err)
+                      Nothing -> do
+                        Router.appendTurnTrace tracePath Router.TurnTraceEntry
+                          { Router.tteTurnIdx          = turnIdx
+                          , Router.tteGateway          = gw
+                          , Router.tteModelId          = mid
+                          , Router.tteTurnMs           = callWallMs
+                          , Router.ttePromptTokens     = 0
+                          , Router.tteCompletionTokens = 0
+                          , Router.tteFinishReason     = "http_error"
+                          , Router.tteToolCalls        = []
+                          , Router.tteFilesMutated     = []
+                          }
+                        pure (Left (err, gw <> "/" <> mid))
 
   tBudgetStart <- getMonotonicTimeNSec
   mRes <- timeout (budgetSec * 1000000) (dispatchLoop 1 candidates Nothing)
@@ -1719,14 +2005,19 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
           putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
           pure (Left (errMsg, respMeta))
         _ -> do
-          let sections = concatMap (splitSections . sanityDiff) diffBlocks
-          normalized <- mapM (normalizeSectionPaths wtDir) sections
+          let sections = concatMap (Proc.splitSections . sanityDiff) diffBlocks
+          normalized <- mapM (Proc.normalizeSectionPaths abortVar wtDir) sections
           let sectionFiles = [ wtDir </> (".utai-" ++ show attempt ++ "-" ++ show i ++ ".patch") | i <- [1 .. length normalized] ]
-          results <- mapM (\(f, s) -> applyDiffSection wtDir f s) (zip sectionFiles normalized)
+              cleanupPatchFiles = forM_ sectionFiles $ \sf -> void (try @SomeException (removeFile sf))
+          results <- mapM (\(f, s) -> Proc.applyDiffSection abortVar wtDir f s) (zip sectionFiles normalized)
+            `finally` cleanupPatchFiles
           let failures = [ (n, e) | Left (n, e) <- results ]
               applied  = [ (f, p) | Right (f, p) <- results ]
-          if null failures then pure () else mapM_ (\(f, p) -> rollbackDiffSection wtDir f p) applied
-          mapM_ removeFile sectionFiles
+          if null failures
+            then pure ()
+            else do
+              cleanAbort <- Proc.noAbortVar
+              mapM_ (\(f, p) -> Proc.rollbackDiffSection cleanAbort wtDir f p) applied
           case failures of
             [] -> do
               logEvent dbPath tId "UTAI_SUCCEEDED" ("Utai returned " <> T.pack (show (T.length (respContent resp))) <> " chars; applied " <> T.pack (show (length normalized)) <> " diff section(s)")
@@ -1738,128 +2029,9 @@ runUtaiStep wtDir packet dbPath mRepairPrompt attempt = do
               putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
               pure (Left (errMsg, respMeta))
 
--- | Split a sanitized diff block into per-file sections. A section starts
--- at a `--- ` (or `diff --git`) line and runs until the next section
--- start. Lines before the first section are discarded; trailing blank
--- lines within a section are dropped (they read as spurious context and
--- overrun `git apply` counts).
-splitSections :: Text -> [Text]
-splitSections txt = go (T.lines txt)
-  where
-    isStart l = "--- " `T.isPrefixOf` l || "diff --git " `T.isPrefixOf` l
-    go [] = []
-    go (l:ls)
-      | isStart l = let (raw, more) = span (not . isStart) ls
-                        body = reverse (dropWhile T.null (reverse raw))
-                    in T.unlines (l : body) : go more
-      | otherwise = go ls
-
--- | Target path of a diff section, for error messages.
-sectionTarget :: Text -> Text
-sectionTarget txt = go (T.lines txt)
-  where
-    go [] = "<unknown file>"
-    go (l:rest)
-      | "+++ " `T.isPrefixOf` l =
-          let p = T.strip (T.drop 4 l)
-              p1 = if "a/" `T.isPrefixOf` p || "b/" `T.isPrefixOf` p then T.drop 2 p else p
-          in if T.null p1 then go rest else p1
-      | otherwise = go rest
-
--- | Models routinely drop leading directory components from diff paths
--- (e.g. `gargamelle-audit/test/Main.hs` for
--- `packages/gargamelle-audit/test/Main.hs`). For modification sections
--- whose path does not exist in the worktree, search for a unique file
--- with the same path suffix and rewrite the section headers to it.
-normalizeSectionPaths :: FilePath -> Text -> IO Text
-normalizeSectionPaths wtDir section = do
-  let ls = T.lines section
-      target = sectionTarget section
-      isNewFile = any (T.isPrefixOf "--- /dev/null") ls
-  if target == "<unknown file>" || isNewFile
-    then pure section
-    else do
-      exists <- doesFileExist (wtDir </> T.unpack target)
-      if exists
-        then pure section
-        else do
-          candidates <- findBySuffix wtDir target
-          case candidates of
-            [cand] -> pure (rewritePaths target cand section)
-            (cand:_) -> pure (rewritePaths target cand section)
-            _ -> pure section
-  where
-    findBySuffix root suffix = do
-      (_code, outBs, _errBs) <- readProcess (proc "find" [root, "-type", "f", "-name", takeFileName (T.unpack suffix)])
-      let out = TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict outBs)
-          normRoot = reverse $ dropWhile (== '/') $ reverse root
-          prefix = T.pack (normRoot ++ "/")
-          rawCands = [ T.strip (T.drop (T.length prefix) l) | l <- T.lines out, T.isPrefixOf prefix l ]
-          exactSuffix = if "/" `T.isPrefixOf` suffix then suffix else "/" <> suffix
-          filtered = filter (\c -> T.isSuffixOf exactSuffix ("/" <> c)) rawCands
-      pure (if null filtered then rawCands else filtered)
-    rewritePaths old new txt = T.unlines (map rewrite (T.lines txt))
-      where
-        rewrite l
-          | "--- " `T.isPrefixOf` l = rewriteOne "--- " l
-          | "+++ " `T.isPrefixOf` l = rewriteOne "+++ " l
-          | otherwise = l
-        rewriteOne marker l =
-          let p = T.strip (T.drop 4 l)
-              (prefix, stripped) = if "a/" `T.isPrefixOf` p || "b/" `T.isPrefixOf` p
-                                    then (T.take 2 p, T.drop 2 p) else ("", p)
-          in if stripped == old then marker <> prefix <> new else l
-
--- | Apply one per-file diff section. Models emit two header styles —
--- `--- a/path` / `+++ b/path` (git's default -p1) or bare repo-relative
--- paths (needs -p0) — so try `git apply` (strict) at the right strip
--- level first, then the other, then GNU `patch` (fuzzy anchor search,
--- tolerates invented context lines). Returns the patch file and the
--- applied (tool, strip flag) for rollback, or the section target plus
--- the aggregated stderr.
-applyDiffSection :: FilePath -> FilePath -> Text -> IO (Either (Text, Text) (FilePath, (FilePath, Maybe FilePath)))
-applyDiffSection wtDir patchFile section = do
-  TIO.writeFile patchFile section
-  let hasAbPrefix = any (\l -> "--- a/" `T.isPrefixOf` l || "+++ b/" `T.isPrefixOf` l) (T.lines section)
-      appliers :: [(FilePath, Maybe FilePath)]
-      appliers = if hasAbPrefix
-        then [("git", Nothing), ("git", Just "-p0"), ("patch", Just "-p1"), ("patch", Just "-p0")]
-        else [("git", Just "-p0"), ("git", Nothing), ("patch", Just "-p0"), ("patch", Just "-p1")]
-  go appliers []
-  where
-    applierArgs (tool, lvl) = case tool of
-      "patch" -> ["-s", "--batch", "--fuzz=3"] ++ maybe [] (\a -> [a]) lvl ++ [patchFile]
-      _       -> ["apply", "--recount", "--whitespace=nowarn"] ++ maybe [] (\a -> [a]) lvl ++ [patchFile]
-    go [] errs = pure (Left (sectionTarget section, T.pack (unlines (reverse errs))))
-    go ((tool, lvl):rest) errs = do
-      let args = applierArgs (tool, lvl)
-          toolTag = tool <> " " <> maybe "default" id lvl
-      (code, outBs, errBs) <- readProcess (setWorkingDir wtDir (proc tool args))
-      case code of
-        ExitSuccess -> pure (Right (patchFile, (tool, lvl)))
-        ExitFailure c -> do
-          case tool of
-            -- patch applies hunks individually: a failed attempt may
-            -- leave the file half-patched; reverse it before continuing.
-            "patch" -> rollbackDiffSection wtDir patchFile (tool, lvl)
-            _ -> pure ()
-          go rest ((toolTag <> " [exit " <> show c <> "]: " <> T.unpack (trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs]))))) : errs)
-
--- | Reverse-apply a previously applied section (used to roll the
--- worktree back to a clean pre-attempt state after a partial failure).
-rollbackDiffSection :: FilePath -> FilePath -> (FilePath, Maybe FilePath) -> IO ()
-rollbackDiffSection wtDir patchFile (tool, lvl) = do
-  let args = case tool of
-        "patch" -> ["-R", "-s", "--batch"] ++ maybe [] (\a -> [a]) lvl ++ [patchFile]
-        _       -> ["apply", "-R", "--recount", "--whitespace=nowarn"] ++ maybe [] (\a -> [a]) lvl ++ [patchFile]
-  _ <- readProcess (setWorkingDir wtDir (proc tool args))
-  _ <- readProcess (proc "find" [wtDir, "-name", "*.rej", "-delete"])
-  _ <- readProcess (proc "find" [wtDir, "-name", "*.orig", "-delete"])
-  pure ()
-
 -- | Execute task script in the isolated worktree with quota firewall env.
-runScriptStep :: Bool -> FilePath -> FilePath -> IO (Either Text Text)
-runScriptStep allowMetered wtDir scriptPath = do
+runScriptStep :: TVar (Maybe Text) -> Int -> Bool -> FilePath -> FilePath -> IO (Either Text Text)
+runScriptStep abortVar budgetSec allowMetered wtDir scriptPath = do
   putStrLn $ "  -> Running task script: " ++ scriptPath
   mBwrapEnv <- lookupEnv "YAMAARASHI_BWRAP"
   let useBwrap = mBwrapEnv == Just "1"
@@ -1880,20 +2052,22 @@ runScriptStep allowMetered wtDir scriptPath = do
       case code of
         ExitSuccess -> pure (Right "script")
         ExitFailure c -> do
-          let combined = trimErrorOutput (outText <> "\n" <> errText)
+          let combined = Proc.trimErrorOutput (outText <> "\n" <> errText)
           pure (Left $ "Task script (caged) " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> combined)
     else do
       workerEnv <- buildWorkerEnv allowMetered
-      (code, outBs, errBs) <- readProcess (setEnv workerEnv (setWorkingDir wtDir (proc "sh" [scriptPath])))
-      case code of
-        ExitSuccess -> pure (Right "script")
-        ExitFailure c -> do
-          let errText = trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
+      res <- Proc.runBoundedProc abortVar budgetSec (setEnv workerEnv (setWorkingDir wtDir (proc "sh" [scriptPath])))
+      case res of
+        Proc.ProcAborted r -> pure (Left ("Aborted: " <> r))
+        Proc.ProcTimedOut s -> pure (Left ("Task script timed out after " <> T.pack (show s) <> "s"))
+        Proc.ProcExited ExitSuccess _ _ -> pure (Right "script")
+        Proc.ProcExited (ExitFailure c) outBs errBs -> do
+          let errText = Proc.trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
           pure (Left $ "Task script " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> errText)
 
 -- | Execute task Go script via Go or Yaegi interpreter with quota firewall env.
-runYaegiStep :: Bool -> FilePath -> FilePath -> IO (Either Text Text)
-runYaegiStep allowMetered wtDir scriptPath = do
+runYaegiStep :: TVar (Maybe Text) -> Int -> Bool -> FilePath -> FilePath -> IO (Either Text Text)
+runYaegiStep abortVar budgetSec allowMetered wtDir scriptPath = do
   putStrLn $ "  -> Running task Go script: " ++ scriptPath
   mBwrapEnv <- lookupEnv "YAMAARASHI_BWRAP"
   let useBwrap = mBwrapEnv == Just "1"
@@ -1918,15 +2092,17 @@ runYaegiStep allowMetered wtDir scriptPath = do
           case code of
             ExitSuccess -> pure (Right "go")
             ExitFailure c -> do
-              let combined = trimErrorOutput (outText <> "\n" <> errText)
+              let combined = Proc.trimErrorOutput (outText <> "\n" <> errText)
               pure (Left $ "Go script (caged) " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> combined)
         else do
           workerEnv <- buildWorkerEnv allowMetered
-          (code, outBs, errBs) <- readProcess (setEnv workerEnv (setWorkingDir wtDir (proc goBin ["run", scriptPath])))
-          case code of
-            ExitSuccess -> pure (Right "go")
-            ExitFailure c -> do
-              let errText = trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
+          res <- Proc.runBoundedProc abortVar budgetSec (setEnv workerEnv (setWorkingDir wtDir (proc goBin ["run", scriptPath])))
+          case res of
+            Proc.ProcAborted r -> pure (Left ("Aborted: " <> r))
+            Proc.ProcTimedOut s -> pure (Left ("Go script timed out after " <> T.pack (show s) <> "s"))
+            Proc.ProcExited ExitSuccess _ _ -> pure (Right "go")
+            Proc.ProcExited (ExitFailure c) outBs errBs -> do
+              let errText = Proc.trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
               pure (Left $ "Go script " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> errText)
     (Nothing, Just yaegiBin) ->
       if useBwrap
@@ -1946,22 +2122,24 @@ runYaegiStep allowMetered wtDir scriptPath = do
           case code of
             ExitSuccess -> pure (Right "yaegi")
             ExitFailure c -> do
-              let combined = trimErrorOutput (outText <> "\n" <> errText)
+              let combined = Proc.trimErrorOutput (outText <> "\n" <> errText)
               pure (Left $ "Yaegi script (caged) " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> combined)
         else do
           workerEnv <- buildWorkerEnv allowMetered
-          (code, outBs, errBs) <- readProcess (setEnv workerEnv (setWorkingDir wtDir (proc yaegiBin ["run", scriptPath])))
-          case code of
-            ExitSuccess -> pure (Right "yaegi")
-            ExitFailure c -> do
-              let errText = trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
+          res <- Proc.runBoundedProc abortVar budgetSec (setEnv workerEnv (setWorkingDir wtDir (proc yaegiBin ["run", scriptPath])))
+          case res of
+            Proc.ProcAborted r -> pure (Left ("Aborted: " <> r))
+            Proc.ProcTimedOut s -> pure (Left ("Yaegi script timed out after " <> T.pack (show s) <> "s"))
+            Proc.ProcExited ExitSuccess _ _ -> pure (Right "yaegi")
+            Proc.ProcExited (ExitFailure c) outBs errBs -> do
+              let errText = Proc.trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
               pure (Left $ "Yaegi script " <> T.pack scriptPath <> " failed with code " <> T.pack (show c) <> ":\n" <> errText)
     (Nothing, Nothing) ->
       pure (Left "Go executor requested, but neither 'go' nor 'yaegi' was found in PATH.")
 
 -- | Delegate task execution to a spawned Hermes leaf worker agent.
-runHermesStep :: FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either Text Text)
-runHermesStep wtDir packet dbPath mRepairPrompt attempt = do
+runHermesStep :: TVar (Maybe Text) -> FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either Text Text)
+runHermesStep abortVar wtDir packet dbPath mRepairPrompt attempt = do
   mHermes <- findExecutable "hermes"
   case mHermes of
     Nothing -> pure (Left "Hermes executor requested, but 'hermes' executable was not found in PATH.")
@@ -1998,24 +2176,27 @@ runHermesStep wtDir packet dbPath mRepairPrompt attempt = do
           cmdArgs = baseArgs ++ skillsArgs ++ modelArgs
 
       putStrLn $ "=== [yamaarashi-exec] Command: " ++ hermesBin ++ " --in " ++ wtDir ++ " -z <prompt> --yolo --accept-hooks ==="
-      mRes <- timeout ((budgetSec + 30) * 1000000) $ do
-        (exitCode, outBs, errBs) <- readProcess (setEnv workerEnv (proc hermesBin cmdArgs))
-        BSL.writeFile workerLogFile (BSL.concat [outBs, "\n--- STDERR ---\n", errBs])
-        pure exitCode
-
-      case mRes of
-        Nothing -> do
-          let errMsg = "Hermes execution timed out after " ++ show budgetSec ++ " seconds."
-          logEvent dbPath tId "HERMES_TIMEOUT" (T.pack errMsg)
-          pure (Left $ T.pack errMsg)
-        Just ExitSuccess -> do
-          logEvent dbPath tId "HERMES_SUCCEEDED" ("Hermes task execution exited with code 0 (attempt " <> T.pack (show attempt) <> ")")
-          putStrLn "=== [yamaarashi-exec] Hermes leaf worker completed successfully ==="
-          pure (Right "hermes")
-        Just (ExitFailure code) -> do
-          let errMsg = "Hermes execution failed with exit code " ++ show code ++ " (see " ++ workerLogFile ++ ")"
-          logEvent dbPath tId "HERMES_FAILED" (T.pack errMsg)
-          pure (Left $ T.pack errMsg)
+      procRes <- Proc.runBoundedProc abortVar (budgetSec + 30) (setEnv workerEnv (proc hermesBin cmdArgs))
+      case procRes of
+        Proc.ProcAborted r -> do
+          let errMsg = "Hermes execution aborted: " <> r
+          logEvent dbPath tId "HERMES_FAILED" errMsg
+          pure (Left errMsg)
+        Proc.ProcTimedOut s -> do
+          let errMsg = "Hermes execution timed out after " <> T.pack (show s) <> " seconds."
+          logEvent dbPath tId "HERMES_TIMEOUT" errMsg
+          pure (Left errMsg)
+        Proc.ProcExited exitCode outBs errBs -> do
+          BSL.writeFile workerLogFile (BSL.concat [outBs, "\n--- STDERR ---\n", errBs])
+          case exitCode of
+            ExitSuccess -> do
+              logEvent dbPath tId "HERMES_SUCCEEDED" ("Hermes task execution exited with code 0 (attempt " <> T.pack (show attempt) <> ")")
+              putStrLn "=== [yamaarashi-exec] Hermes leaf worker completed successfully ==="
+              pure (Right "hermes")
+            ExitFailure code -> do
+              let errMsg = "Hermes execution failed with exit code " ++ show code ++ " (see " ++ workerLogFile ++ ")"
+              logEvent dbPath tId "HERMES_FAILED" (T.pack errMsg)
+              pure (Left $ T.pack errMsg)
 
 -- | Construct structured prompt markdown for the spawned leaf worker.
 buildWorkerPrompt :: TaskPacket -> Text
@@ -2113,39 +2294,47 @@ buildRepairPrompt packet errorOutput attempt maxAtt =
 
 -- | Verification gate: builds packages, runs tests, and audits code.
 -- Returns Right () on success, or Left errorOutput on failure.
-runVerificationGate :: FilePath -> TaskPacket -> IO (Either Text ())
-runVerificationGate wtDir packet = do
+runVerificationGate :: ExecRuntime -> FilePath -> TaskPacket -> IO (Either Text ())
+runVerificationGate rt wtDir packet = do
   let gateSec = maybe 900 id (packetRunBudget packet)
-  let tId = packetId packet
+      abortVar = rtAbortVar rt
+      tId = packetId packet
   case tId of
     "fix-kogaki-wire-lexer-nonempty" -> do
       putStrLn "  [Gate 1/3] Building kogaki-wire..."
-      res1 <- runGateCmd wtDir gateSec "cabal" ["v2-build", "kogaki-wire"]
+      res1 <- runGateCmd abortVar wtDir gateSec "cabal" ["v2-build", "kogaki-wire"]
       case res1 of
         Left err -> pure (Left err)
         Right () -> do
           putStrLn "  [Gate 2/3] Running test-kogaki-wire..."
-          res2 <- runGateCmd wtDir gateSec "cabal" ["v2-test", "kogaki-wire"]
+          res2 <- runGateCmd abortVar wtDir gateSec "cabal" ["v2-test", "kogaki-wire"]
           case res2 of
             Left err -> pure (Left err)
             Right () -> do
               putStrLn "  [Gate 3/3] Auditing Kogaki.Wire.Json.Lexer for zero partial functions..."
               let targetFile = wtDir </> "packages/kogaki/kogaki-wire/src/Kogaki/Wire/Json/Lexer.hs"
-              (code, out, _) <- readProcess (proc "grep" ["-n", "-E", "BSC\\.head|BS\\.tail|!!", targetFile])
-              case code of
-                ExitFailure 1 -> do
+              grepRes <- Proc.runBoundedProc abortVar 30 (proc "grep" ["-n", "-E", "BSC\\.head|BS\\.tail|!!", targetFile])
+              case grepRes of
+                Proc.ProcAborted r -> pure (Left ("Aborted: " <> r))
+                Proc.ProcTimedOut s -> pure (Left ("Grep audit timed out after " <> T.pack (show s) <> "s"))
+                Proc.ProcExited (ExitFailure 1) _ _ -> do
                   putStrLn "  [AUDIT PASS] Zero partial function calls found!"
                   pure (Right ())
-                ExitSuccess -> do
-                  let outStr = BSC.unpack (BSC.toStrict out)
+                Proc.ProcExited ExitSuccess out _ -> do
+                  let outStr = BSC.unpack (BSL.toStrict out)
                   putStrLn $ "  [AUDIT FAIL] Found partial function calls in " ++ targetFile ++ ":\n" ++ outStr
                   pure (Left $ "Audit failed: partial functions remain in Kogaki.Wire.Json.Lexer:\n" <> T.pack outStr)
-                ExitFailure other ->
+                Proc.ProcExited (ExitFailure other) _ _ ->
                   pure (Left $ "Grep audit exited with code: " <> T.pack (show other))
     _ -> do
-      (diffCode, _, _) <- readProcess (setWorkingDir wtDir (proc "git" ["diff", "--quiet", "HEAD"]))
-      (_, untrackedOut, _) <- readProcess (setWorkingDir wtDir (proc "git" ["status", "--porcelain"]))
-      let hasChanges = diffCode /= ExitSuccess || not (BSL.null (BSL.filter (\w -> w /= 32 && w /= 10) untrackedOut))
+      diffRes <- Proc.runBoundedProc abortVar 30 (setWorkingDir wtDir (proc "git" ["diff", "--quiet", "HEAD"]))
+      statRes <- Proc.runBoundedProc abortVar 30 (setWorkingDir wtDir (proc "git" ["status", "--porcelain"]))
+      let (diffCode, untrackedOut) = case (diffRes, statRes) of
+            (Proc.ProcAborted r, _) -> (ExitFailure 1, BSL.pack (map (fromIntegral . fromEnum) ("ABORTED:" ++ T.unpack r)))
+            (_, Proc.ProcAborted r) -> (ExitFailure 1, BSL.pack (map (fromIntegral . fromEnum) ("ABORTED:" ++ T.unpack r)))
+            (Proc.ProcExited dc _ _, Proc.ProcExited _ uo _) -> (dc, uo)
+            _ -> (ExitFailure 1, BSL.empty)
+          hasChanges = diffCode /= ExitSuccess || not (BSL.null (BSL.filter (\w -> w /= 32 && w /= 10) untrackedOut))
       if not hasChanges
         then pure (Left "Verification gate failed: No files were modified or created by the worker.")
         else do
@@ -2154,13 +2343,13 @@ runVerificationGate wtDir packet = do
           pkgRes <- if null pkgs && null vCmds
             then do
               putStrLn "  [Gate] Running general cabal v2-build all..."
-              runGateCmd wtDir gateSec "cabal" ["v2-build", "all"]
+              runGateCmd abortVar wtDir gateSec "cabal" ["v2-build", "all"]
             else do
               let checkPkgs [] = pure (Right ())
                   checkPkgs (p:ps) = do
                     let target = if p == "frankenstein" then "lib:frankenstein" else T.unpack p
                     putStrLn $ "  [Gate] Building package: " ++ target
-                    r <- runGateCmd wtDir gateSec "cabal" ["v2-build", target]
+                    r <- runGateCmd abortVar wtDir gateSec "cabal" ["v2-build", target]
                     case r of
                       Left err -> pure (Left err)
                       Right () -> checkPkgs ps
@@ -2175,7 +2364,7 @@ runVerificationGate wtDir packet = do
                   let runCmds [] = pure (Right ())
                       runCmds (cmd:rest) = do
                         putStrLn $ "  [Gate Command] Running: " ++ T.unpack cmd
-                        r <- runGateCmd wtDir gateSec "sh" ["-c", T.unpack cmd]
+                        r <- runGateCmd abortVar wtDir gateSec "sh" ["-c", T.unpack cmd]
                         case r of
                           Left err -> pure (Left err)
                           Right () -> runCmds rest
@@ -2193,16 +2382,16 @@ runVerificationGate wtDir packet = do
                       putStrLn $ "  [Gate] Running Go verification script: " ++ verifyGoScript
                       mGo <- findExecutable "go"
                       case mGo of
-                        Just goBin -> runGateCmd wtDir gateSec goBin ["run", verifyGoScript]
+                        Just goBin -> runGateCmd abortVar wtDir gateSec goBin ["run", verifyGoScript]
                         Nothing -> do
                           mYaegi <- findExecutable "yaegi"
                           case mYaegi of
-                            Just yaegiBin -> runGateCmd wtDir gateSec yaegiBin ["run", verifyGoScript]
+                            Just yaegiBin -> runGateCmd abortVar wtDir gateSec yaegiBin ["run", verifyGoScript]
                             Nothing -> pure (Left "Go verification script present, but neither 'go' nor 'yaegi' was found in PATH.")
                     else if hasVerify
                       then do
                         putStrLn $ "  [Gate] Running verification script: " ++ verifyScript
-                        runGateCmd wtDir gateSec "sh" [verifyScript]
+                        runGateCmd abortVar wtDir gateSec "sh" [verifyScript]
                       else pure (Right ())
 
                   case scriptRes of
@@ -2214,13 +2403,14 @@ runVerificationGate wtDir packet = do
                           mV3Gate <- findExecutable "yamaarashi-v3-gate"
                           case mV3Gate of
                             Just v3Bin -> do
-                              runGateCmd wtDir gateSec v3Bin ["-packet", pPath, "-workdir", wtDir, "-base-ref", "HEAD"]
+                              runGateCmd abortVar wtDir gateSec v3Bin ["-packet", pPath, "-workdir", wtDir, "-base-ref", "HEAD"]
                             Nothing -> pure (Left "VACUOUS_GATE_REJECT: yamaarashi-v3-gate binary not found on PATH")
                         _ -> pure (Right ())
 
--- | Execute a verification command and capture its output on failure with a hard 180s timeout.
-runGateCmd :: FilePath -> Int -> String -> [String] -> IO (Either Text ())
-runGateCmd workDir timeoutSec cmd rawArgs = do
+-- | Execute a verification command with closed stdin, process-group isolation,
+-- abort sensitivity, and bounded wall-clock timeout.
+runGateCmd :: TVar (Maybe Text) -> FilePath -> Int -> String -> [String] -> IO (Either Text ())
+runGateCmd abortVar workDir timeoutSec cmd rawArgs = do
   mJobsEnv <- lookupEnv "YAMAARASHI_CABAL_JOBS"
   let cabalJobs = case mJobsEnv of
         Just j | not (null j) -> ["-j" ++ j]
@@ -2228,30 +2418,22 @@ runGateCmd workDir timeoutSec cmd rawArgs = do
       args = if cmd == "cabal" && not (any (`elem` rawArgs) ["-j", "--jobs"])
                then rawArgs ++ cabalJobs
                else rawArgs
-  mRes <- timeout (timeoutSec * 1000000) $ readProcess (setWorkingDir workDir (proc cmd args))
-  case mRes of
-    Nothing -> do
-      let desc = T.pack cmd <> " " <> T.unwords (map T.pack args)
-      putStrLn $ "  [Gate TIMEOUT] " ++ cmd ++ " " ++ unwords args ++ " (exceeded " ++ show timeoutSec ++ "s)"
-      pure (Left ("Verification command timed out after " <> T.pack (show timeoutSec) <> " seconds (" <> desc <> ")"))
-    Just (code, outBs, errBs) ->
-      case code of
-        ExitSuccess -> do
-          putStrLn $ "  [Gate PASS] " ++ cmd ++ " " ++ unwords args
-          pure (Right ())
-        ExitFailure c -> do
-          let errText = trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
-              desc = T.pack cmd <> " " <> T.unwords (map T.pack args)
-          putStrLn $ "  [Gate FAIL] " ++ cmd ++ " " ++ unwords args ++ " (exit " ++ show c ++ ")"
-          pure (Left ("Command failed with exit code " <> T.pack (show c) <> " (" <> desc <> "):\n" <> errText))
-
--- | Trim excessively long error outputs to avoid blowing up prompt budgets.
-trimErrorOutput :: Text -> Text
-trimErrorOutput txt =
-  let lns = T.lines txt
-  in if length lns > 200
-       then T.unlines (take 40 lns ++ ["\n... [truncated " <> T.pack (show (length lns - 200)) <> " lines of build output] ...\n"] ++ drop (length lns - 160) lns)
-       else txt
+      desc = T.pack cmd <> " " <> T.unwords (map T.pack args)
+  procRes <- Proc.runBoundedProc abortVar timeoutSec (setWorkingDir workDir (proc cmd args))
+  case procRes of
+    Proc.ProcAborted reason -> do
+      putStrLn $ "  [Gate ABORTED] " ++ cmd ++ " " ++ unwords args ++ " (" ++ T.unpack reason ++ ")"
+      pure (Left ("Verification command aborted (" <> reason <> "): " <> desc))
+    Proc.ProcTimedOut sec -> do
+      putStrLn $ "  [Gate TIMEOUT] " ++ cmd ++ " " ++ unwords args ++ " (exceeded " ++ show sec ++ "s)"
+      pure (Left ("Verification command timed out after " <> T.pack (show sec) <> " seconds (" <> desc <> ")"))
+    Proc.ProcExited ExitSuccess _ _ -> do
+      putStrLn $ "  [Gate PASS] " ++ cmd ++ " " ++ unwords args
+      pure (Right ())
+    Proc.ProcExited (ExitFailure c) outBs errBs -> do
+      let errText = Proc.trimErrorOutput (TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict (BSL.concat [outBs, "\n", errBs])))
+      putStrLn $ "  [Gate FAIL] " ++ cmd ++ " " ++ unwords args ++ " (exit " ++ show c ++ ")"
+      pure (Left ("Command failed with exit code " <> T.pack (show c) <> " (" <> desc <> "):\n" <> errText))
 
 -- | Create git commit in worktree with standard attribution trailers.
 createGitCommit :: FilePath -> TaskPacket -> StepMeta -> IO Text

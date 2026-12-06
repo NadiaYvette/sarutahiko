@@ -56,6 +56,8 @@ data NodeState
   | StatePaused
   | StateDraining
   | StateBlockedTriage
+  | StateUndead
+  | StateFailed
   | StateCompleted
   | StateCanceled
   | StateSuperseded
@@ -68,6 +70,8 @@ nodeStateToText = \case
   StatePaused        -> "paused"
   StateDraining      -> "draining"
   StateBlockedTriage -> "blocked_triage"
+  StateUndead        -> "undead"
+  StateFailed        -> "failed"
   StateCompleted     -> "completed"
   StateCanceled      -> "canceled"
   StateSuperseded    -> "superseded"
@@ -79,6 +83,8 @@ textToNodeState = \case
   "paused"         -> StatePaused
   "draining"       -> StateDraining
   "blocked_triage" -> StateBlockedTriage
+  "undead"         -> StateUndead
+  "failed"         -> StateFailed
   "completed"      -> StateCompleted
   "canceled"       -> StateCanceled
   "superseded"     -> StateSuperseded

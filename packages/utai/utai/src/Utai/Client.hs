@@ -26,7 +26,9 @@ module Utai.Client
   , runModelAPIOpenAI
   ) where
 
-import Control.Exception (SomeException, catch, finally)
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.STM (atomically)
+import Control.Exception (SomeException, bracket, catch, finally, onException, try)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
 import Data.Text (Text)
@@ -38,7 +40,26 @@ import Effectful.Dispatch.Dynamic (interpret)
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode (..))
 import System.IO (hClose, openBinaryTempFile)
-import System.Process.Typed (byteStringInput, proc, readProcess, setStdin)
+import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcessGroup)
+import System.Posix.Types (CPid (..))
+import System.Process.Typed
+  ( Process
+  , byteStringOutput
+  , closed
+  , getExitCode
+  , getPid
+  , getStderr
+  , getStdout
+  , proc
+  , setCreateGroup
+  , setStderr
+  , setStdin
+  , setStdout
+  , startProcess
+  , stopProcess
+  , waitExitCode
+  )
+import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
 import Sarutahiko.Effect.ModelAPI
@@ -55,12 +76,39 @@ callOpenAI = callOpenAIWithTimeout 60 10
 callOpenAIWithMeta :: ProviderProfile -> CompletionReq -> IO (Either Text CompletionResp, RateLimitMeta)
 callOpenAIWithMeta = callOpenAIWithMetaAndTimeout 60 10
 
+-- | Terminate a child process group cleanly (SIGTERM -> brief wait -> SIGKILL).
+killCurlGroup :: Process stdin stdout stderr -> IO ()
+killCurlGroup procH = do
+  mPid <- getPid procH
+  case mPid of
+    Nothing -> pure ()
+    Just (CPid cpid) -> do
+      let pgid = fromIntegral cpid
+      _ <- try @SomeException (signalProcessGroup sigTERM pgid)
+      let waitGone 0 = do
+            _ <- try @SomeException (signalProcessGroup sigKILL pgid)
+            pure ()
+          waitGone n = do
+            mEc <- getExitCode procH
+            case mEc of
+              Just _  -> pure ()
+              Nothing -> do
+                alive <- try @SomeException (signalProcessGroup nullSignal pgid)
+                case alive of
+                  Left _  -> pure ()
+                  Right _ -> threadDelay 100000 >> waitGone (n - 1)
+      waitGone (20 :: Int)
+  _ <- try @SomeException (stopProcess procH)
+  pure ()
+
 -- | Call an OpenAI-compatible endpoint with explicit max execution and connect timeouts, capturing headers.
 callOpenAIWithMetaAndTimeout :: Int -> Int -> ProviderProfile -> CompletionReq -> IO (Either Text CompletionResp, RateLimitMeta)
 callOpenAIWithMetaAndTimeout maxSec connectSec profile req = do
   tmpDir <- getTemporaryDirectory
   (headerFile, headerHandle) <- openBinaryTempFile tmpDir "utai-headers.txt"
   hClose headerHandle
+  (reqFile, reqHandle) <- openBinaryTempFile tmpDir "utai-req.json"
+  hClose reqHandle
   let url = T.unpack (profileBaseUrl profile <> "/chat/completions")
       authArgs =
         if T.null (profileApiKey profile)
@@ -80,33 +128,51 @@ callOpenAIWithMetaAndTimeout maxSec connectSec profile req = do
         ++ authArgs
         ++
         [ "-H", "Content-Type: application/json"
-        , "--data-binary", "@-"
+        , "--data-binary", "@" <> reqFile
         ]
-      p = setStdin (byteStringInput (BSL.fromStrict bodyBytes)) (proc "curl" args)
+      p = setCreateGroup True
+        $ setStdin closed
+        $ setStdout byteStringOutput
+        $ setStderr byteStringOutput
+        $ proc "curl" args
+      outerBudgetSec = max 1 (maxSec + 15)
 
   res <- (do
-    (code, outBs, errBs) <- readProcess p
-    headerText <- (TE.decodeUtf8With TEE.lenientDecode <$> BS.readFile headerFile) `catch` (\(_ :: SomeException) -> pure "")
-    let headerLines = T.lines headerText
-        meta = parseRateLimitHeaders headerLines
-        mStatus = rlHttpStatus meta
-    case code of
-      ExitFailure c -> do
-        let errTxt = TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict errBs)
-        pure (Left ("curl failed with exit code " <> T.pack (show c) <> ": " <> errTxt), meta)
-      ExitSuccess -> do
-        let outStrict = BSL.toStrict outBs
-            outTxt = TE.decodeUtf8With TEE.lenientDecode outStrict
-        case mStatus of
-          Just st | st >= 400 ->
-            pure (Left ("HTTP " <> T.pack (show st) <> ": " <> outTxt), meta)
-          _ ->
-            case decodeChatCompletionResp outStrict of
-              Left parseErr ->
-                pure (Left ("Failed to parse completion JSON (" <> parseErr <> "): " <> outTxt), meta)
-              Right resp ->
-                pure (Right resp, meta)
-    ) `finally` (removeFile headerFile `catch` (\(_ :: SomeException) -> pure ()))
+    BS.writeFile reqFile bodyBytes
+    mProcRes <- timeout (outerBudgetSec * 1000000) $
+      bracket (startProcess p) stopProcess $ \procH ->
+        (do
+          code <- waitExitCode procH
+          (outBs, errBs) <- atomically ((,) <$> getStdout procH <*> getStderr procH)
+          pure (code, outBs, errBs)
+        ) `onException` killCurlGroup procH
+    case mProcRes of
+      Nothing ->
+        pure (Left ("curl process timed out after " <> T.pack (show outerBudgetSec) <> "s (outer Haskell timeout)"), mempty)
+      Just (code, outBs, errBs) -> do
+        headerText <- (TE.decodeUtf8With TEE.lenientDecode <$> BS.readFile headerFile) `catch` (\(_ :: SomeException) -> pure "")
+        let headerLines = T.lines headerText
+            meta = parseRateLimitHeaders headerLines
+            mStatus = rlHttpStatus meta
+        case code of
+          ExitFailure c -> do
+            let errTxt = TE.decodeUtf8With TEE.lenientDecode (BSL.toStrict errBs)
+            pure (Left ("curl failed with exit code " <> T.pack (show c) <> ": " <> errTxt), meta)
+          ExitSuccess -> do
+            let outStrict = BSL.toStrict outBs
+                outTxt = TE.decodeUtf8With TEE.lenientDecode outStrict
+            case mStatus of
+              Just st | st >= 400 ->
+                pure (Left ("HTTP " <> T.pack (show st) <> ": " <> outTxt), meta)
+              _ ->
+                case decodeChatCompletionResp outStrict of
+                  Left parseErr ->
+                    pure (Left ("Failed to parse completion JSON (" <> parseErr <> "): " <> outTxt), meta)
+                  Right resp ->
+                    pure (Right resp, meta)
+    ) `finally` do
+      removeFile headerFile `catch` (\(_ :: SomeException) -> pure ())
+      removeFile reqFile `catch` (\(_ :: SomeException) -> pure ())
   pure res
 
 -- | Parse HTTP response headers for passive quota and rate limit lease tracking.
