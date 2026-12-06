@@ -16,6 +16,7 @@
 module Utai
   ( module Utai.Types
   , module Utai.Capability
+  , module Utai.Env
   , module Utai.Mock
   , module Utai.Wire
   , module Utai.Client
@@ -23,6 +24,7 @@ module Utai
 
 import Utai.Capability
 import Utai.Client
+import Utai.Env
 import Utai.Mock
 import Utai.Types
 import Utai.Wire

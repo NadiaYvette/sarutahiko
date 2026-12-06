@@ -40,6 +40,7 @@ library
         Utai
         Utai.Types
         Utai.Capability
+        Utai.Env
         Utai.Mock
         Utai.Wire
         Utai.Client

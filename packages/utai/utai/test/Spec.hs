@@ -10,6 +10,7 @@
 module Main (main) where
 
 import qualified Data.ByteString as BS
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import Effectful
 import Hedgehog
@@ -39,6 +40,9 @@ tests = testGroup "utai"
       ]
   , testGroup "Carrier Parity"
       [ testProperty "Dual Carrier Parity: Tagless MockModelT matches Effectful runModelAPIMock" prop_carrier_parity
+      ]
+  , testGroup "XDG Environment"
+      [ testProperty "XDG env parser: parses export KEY=VAL and ignores comments" prop_xdg_env_parsing
       ]
   ]
 
@@ -212,3 +216,17 @@ prop_carrier_parity = property $ do
   respEffectful <- evalIO $ runEff $ runModelAPIMock store (complete req)
 
   diff respTagless (==) respEffectful
+
+prop_xdg_env_parsing :: Property
+prop_xdg_env_parsing = property $ do
+  let sample = T.unlines
+        [ "# comment"
+        , "export OPENROUTER_API_KEY=\"or-key-123\""
+        , "KILO_API_KEY='kilo-456'"
+        , "OMNIROUTE_BASE_URL=http://localhost:20128/v1 # trailing"
+        , "command omniroute \"$@\""
+        ]
+      parsed = parseUtaiEnvFile sample
+  Map.lookup "OPENROUTER_API_KEY" parsed === Just "or-key-123"
+  Map.lookup "KILO_API_KEY" parsed === Just "kilo-456"
+  Map.lookup "OMNIROUTE_BASE_URL" parsed === Just "http://localhost:20128/v1"

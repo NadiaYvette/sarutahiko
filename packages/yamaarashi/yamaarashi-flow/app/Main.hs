@@ -50,6 +50,7 @@ import Utai
   , Usage (..)
   , callOpenAIWithMetaAndTimeout
   , defaultModelOptions
+  , lookupUtaiEnv
   , omnirouteProfile
   , opencodeProfile
   , kiloProfile
@@ -1521,19 +1522,26 @@ buildUtaiContext wtDir packet = do
 profileForCandidate :: Text -> Text -> IO ProviderProfile
 profileForCandidate gw modelId = case gw of
   "kilo" -> do
-    mKey <- lookupEnv "KILO_API_KEY"
+    mKey <- lookupUtaiEnv "KILO_API_KEY"
     let p = kiloProfile (T.pack <$> mKey)
     pure p { profileModels = [modelId] }
   "openrouter" -> do
-    mKey <- lookupEnv "OPENROUTER_API_KEY"
+    mKey <- lookupUtaiEnv "OPENROUTER_API_KEY"
     let p = openrouterProfile (maybe "" T.pack mKey)
     pure p { profileModels = [modelId] }
   "ollama" -> do
-    mHost <- lookupEnv "OLLAMA_HOST"
+    mHost <- lookupUtaiEnv "OLLAMA_HOST"
     let p = ollamaProfile (T.pack <$> mHost)
     pure p { profileModels = [modelId] }
   "opencode" -> pure opencodeProfile { profileModels = [modelId] }
-  _          -> pure omnirouteProfile { profileModels = [modelId] }
+  _ -> do
+    mUrl <- lookupUtaiEnv "OMNIROUTE_BASE_URL"
+    mKey <- lookupUtaiEnv "OMNIROUTE_API_KEY"
+    pure omnirouteProfile
+      { profileBaseUrl = maybe (profileBaseUrl omnirouteProfile) T.pack mUrl
+      , profileApiKey  = maybe (profileApiKey omnirouteProfile) T.pack mKey
+      , profileModels  = [modelId]
+      }
 
 -- | Delegate task execution directly to Utai native LLM client with
 -- adaptive multi-gateway selection and fail-fast 429/5xx rotation.
