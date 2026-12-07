@@ -1601,28 +1601,27 @@ extractDiffBlocks txt = go (T.lines txt)
 -- depends on old contents" despite `--recount`. This rewrites each
 -- header with counts measured from its body.
 sanityDiff :: Text -> Text
-sanityDiff txt = T.unlines (go (T.lines txt))
+sanityDiff txt = T.unlines (go False (T.lines txt))
   where
     isSectionHead x =
       let s = T.strip x
       in "--- " `T.isPrefixOf` s || "+++ " `T.isPrefixOf` s
            || "diff --git" `T.isPrefixOf` s || "@@" `T.isPrefixOf` s
-    go [] = []
-    go (l:ls)
+    go _ [] = []
+    go inNew (l:ls)
+      | "--- " `T.isPrefixOf` T.strip l =
+          let nowNew = "--- /dev/null" `T.isPrefixOf` T.strip l
+          in l : go nowNew ls
       | "@@" `T.isPrefixOf` T.strip l =
           let (rawBody0, rest) = span (\x -> not (isSectionHead x)) ls
-              -- Models emit truly-empty lines where unified diff requires a
-              -- single-space context prefix; a bare empty line truncates
-              -- git's hunk parser and desyncs every subsequent section.
-              -- Trailing empties are section separators, not context: drop
-              -- them BEFORE normalizing/counting, else they become phantom
-              -- trailing context lines and git apply fails to find the hunk.
               rawBody = reverse (dropWhile T.null (reverse rawBody0))
-              body = map (\x -> if T.null x then " " else x) rawBody
+              body = if inNew
+                       then map (\x -> if T.isPrefixOf "+" x then x else "+" <> x) rawBody
+                       else map (\x -> if T.null x then " " else x) rawBody
               isPlus x = T.isPrefixOf "+" x && not (T.isPrefixOf "+++" x)
               isMinus x = T.isPrefixOf "-" x && not (T.isPrefixOf "---" x)
               isCtx x = T.isPrefixOf " " x || T.null x
-              oldC = length (filter (\x -> isMinus x || isCtx x) body)
+              oldC = if inNew then 0 else length (filter (\x -> isMinus x || isCtx x) body)
               newC = length (filter (\x -> isPlus x || isCtx x) body)
               parts = T.splitOn " " (T.strip l)
               parseRange p def = case T.splitOn "," (T.drop 1 p) of
@@ -1634,10 +1633,10 @@ sanityDiff txt = T.unlines (go (T.lines txt))
               parseInt s = case reads (T.unpack s) of
                 [(n, "")] -> Just n
                 _ -> Nothing
-              (oldStart, _oldLen) :: (Int, Int) = case parts of
+              (oldStart, _oldLen) :: (Int, Int) = if inNew then (0, 0) else case parts of
                 (_:r:_) -> parseRange r (1, 1)
                 _ -> (1, 1)
-              (newStart, _newLen) :: (Int, Int) = case parts of
+              (newStart, _newLen) :: (Int, Int) = if inNew then (1, 0) else case parts of
                 (_:_:r:_) -> parseRange r (1, 1)
                 _ -> (1, 1)
               newHeader = T.unwords
@@ -1646,8 +1645,8 @@ sanityDiff txt = T.unlines (go (T.lines txt))
                 , "+" <> T.pack (show newStart) <> "," <> T.pack (show newC)
                 , "@@"
                 ]
-          in newHeader : body ++ go rest
-      | otherwise = l : go ls
+          in newHeader : body ++ go inNew rest
+      | otherwise = l : go inNew ls
 
 -- | Direct-connexion context: the model cannot list or open files, so the
 -- runner embeds a bounded inventory of the worktree (packages, .cabal files,

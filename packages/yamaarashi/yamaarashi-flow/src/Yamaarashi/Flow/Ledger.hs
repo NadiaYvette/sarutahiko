@@ -272,9 +272,7 @@ projectKanban events = KanbanBoard (foldl stepEvent Map.empty events)
 
 -- | Vacuum the SQLite task ledger database to reclaim unused disk space.
 vacuumTaskLedger :: FilePath -> IO ()
-vacuumTaskLedger path =
-  bracket (SQLite.open (T.pack path)) SQLite.close $ \db -> do
-    SQLite.exec db "VACUUM;"
+vacuumTaskLedger path = withTaskDatabase path $ \db -> SQLite.exec db "VACUUM;"
 
 -- | Render a pure Kanban board into human-readable ASCII layout.
 renderKanbanAscii :: KanbanBoard -> Text

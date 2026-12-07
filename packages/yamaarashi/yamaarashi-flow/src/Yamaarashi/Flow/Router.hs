@@ -166,7 +166,10 @@ data ScoredCandidate = ScoredCandidate
   } deriving stock (Eq, Show)
 
 withDb :: FilePath -> (SQLite.Database -> IO a) -> IO a
-withDb dbPath = bracket (SQLite.open (T.pack dbPath)) SQLite.close
+withDb dbPath action =
+  bracket (SQLite.open (T.pack dbPath)) SQLite.close $ \db -> do
+    SQLite.exec db "PRAGMA busy_timeout=10000;"
+    action db
 
 nowEpochSec :: IO Int64
 nowEpochSec = floor <$> getPOSIXTime

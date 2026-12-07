@@ -145,6 +145,7 @@ withWALDatabase :: FilePath -> (SQLite.Database -> IO a) -> IO a
 withWALDatabase dbPath action = do
   createDirectoryIfMissing True (takeDirectory dbPath)
   bracket (SQLite.open (T.pack dbPath)) SQLite.close $ \db -> do
+    SQLite.exec db "PRAGMA busy_timeout=10000;"
     SQLite.exec db "PRAGMA journal_mode=WAL;"
     SQLite.exec db "PRAGMA synchronous=FULL;"
     action db
