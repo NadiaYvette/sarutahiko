@@ -1983,15 +1983,18 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
           normalized <- mapM (Proc.normalizeSectionPaths abortVar wtDir) sections
           let sectionFiles = [ wtDir </> (".utai-" ++ show attempt ++ "-" ++ show i ++ ".patch") | i <- [1 .. length normalized] ]
               cleanupPatchFiles = forM_ sectionFiles $ \sf -> void (try @SomeException (removeFile sf))
-          results <- mapM (\(f, s) -> Proc.applyDiffSection abortVar wtDir f s) (zip sectionFiles normalized)
-            `finally` cleanupPatchFiles
+          results <- (`finally` cleanupPatchFiles) $ do
+            rs <- mapM (\(f, s) -> Proc.applyDiffSection abortVar wtDir f s) (zip sectionFiles normalized)
+            let applied     = [ (f, p) | Right (f, p) <- rs ]
+                hasFailures = any (\r -> case r of Left _ -> True; Right _ -> False) rs
+            if not hasFailures
+              then pure ()
+              else do
+                cleanAbort <- Proc.noAbortVar
+                -- Roll back in reverse application order while patch files still exist.
+                mapM_ (\(f, p) -> Proc.rollbackDiffSection cleanAbort wtDir f p) (reverse applied)
+            pure rs
           let failures = [ (n, e) | Left (n, e) <- results ]
-              applied  = [ (f, p) | Right (f, p) <- results ]
-          if null failures
-            then pure ()
-            else do
-              cleanAbort <- Proc.noAbortVar
-              mapM_ (\(f, p) -> Proc.rollbackDiffSection cleanAbort wtDir f p) applied
           case failures of
             [] -> do
               logEvent dbPath tId "UTAI_SUCCEEDED" ("Utai returned " <> T.pack (show (T.length (respContent resp))) <> " chars; applied " <> T.pack (show (length normalized)) <> " diff section(s)")
