@@ -27,6 +27,9 @@ module Yamaarashi.Flow.Process
   , buildWorkerPromptWithMode
   , buildRepairPrompt
   , buildRepairPromptWithMode
+  , trimDigestBytes
+  , formatPriorAttemptDigest
+  , discoverPackageDirs
   ) where
 
 import Control.Concurrent
@@ -48,14 +51,16 @@ import Control.Concurrent.STM
   , retry
   )
 import Control.Exception (SomeException, bracket, mask, onException, try)
-import Control.Monad (void)
+import Control.Monad (forM, void)
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
+import Data.List (isSuffixOf, nub)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
 import qualified Data.Text.IO as TIO
-import System.Directory (doesFileExist)
+import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeFileName, (</>))
 import System.Posix.Signals
@@ -357,36 +362,35 @@ utaiDiffInstructions = T.unlines
   , "## Direct-Connexion Output Protocol (Utai)"
   , ""
   , "You are invoked as a direct (stateless) model call: you have NO file-editing"
-  , "or shell tools. Express your entire implementation as unified diffs in fenced"
-  , "code blocks opened with ```diff (or ```patch):"
+  , "or shell tools. Express your entire implementation using structured CREATE/EDIT"
+  , "blocks (zero line-number math required):"
   , ""
-  , "    ```diff"
-  , "    --- a/path/to/File.hs"
-  , "    +++ b/path/to/File.hs"
-  , "    @@ -1,2 +1,3 @@"
-  , "     context line"
-  , "    +added line"
-  , "    ```"
+  , "For ANY NEW file (e.g. new source or test module specified in the task):"
+  , "    <<<CREATE path/to/NewFile.hs>>>"
+  , "    -- full file contents"
+  , "    <<<END>>>"
+  , ""
+  , "For ANY EXISTING file (using exact unique substring matching):"
+  , "    <<<EDIT path/to/ExistingFile.hs>>>"
+  , "    <<<SEARCH>>>"
+  , "    exact existing lines from the seed file"
+  , "    <<<REPLACE>>>"
+  , "    replacement lines"
+  , "    <<<END>>>"
   , ""
   , "Rules:"
-  , "1. One fenced block per changed file, paths relative to the repository root."
-  , "   EXISTING files: header MUST be exactly `--- a/path/to/File.hs` and"
-  , "   `+++ b/path/to/File.hs` (no `index`, no `diff --git` lines, no timestamps)."
-  , "   NEW files (not present in the repository context): header MUST be exactly"
-  , "   `--- /dev/null` and `+++ b/path/to/NewFile.hs`."
-  , "2. NEVER create a new package, .cabal file, or top-level module. Work ONLY"
-  , "   within the existing packages named in the spec; extend their existing"
-  , "   .cabal files and source trees. Study the repository context below before"
-  , "   writing any diff; mirror its module naming and dependency conventions."
-  , "3. Context lines must match the existing file content exactly (diff -u style);"
-  , "   keep hunks small and self-contained so `git apply --recount` succeeds."
-  , "4. Emit every changed file (source, .cabal, tests, re-exports) in these blocks;"
-  , "   your response is concatenated and applied verbatim."
-  , "5. If the spec names target files that do not exist yet, still use the"
-  , "   `--- /dev/null` new-file header for them."
-  , "6. Do NOT narrate tool usage, do NOT propose shell commands, and do NOT claim"
-  , "   files were edited - the diff blocks ARE the deliverable. Nothing outside"
-  , "   the fenced blocks is applied."
+  , "1. Paths MUST be relative to the repository root (no leading `/` or `..`)."
+  , "   You MAY emit multiple <<<SEARCH>>>/<<<REPLACE>>>/<<<END>>> sections under"
+  , "   one <<<EDIT path>>> header."
+  , "2. Work within existing packages named in the spec; creating new Haskell"
+  , "   modules or standalone *Spec.hs files via <<<CREATE>>> when specified is"
+  , "   expected and encouraged."
+  , "3. Every new Haskell module under src/ MUST be a complete, compiling module"
+  , "   (>= 15 non-blank implementation lines, zero undefined/stub bodies)."
+  , "4. Legacy fallback: unified ```diff blocks remain accepted if no <<<CREATE>>>"
+  , "   or <<<EDIT>>> markers are present, but <<<CREATE>>>/<<<EDIT>>> is strongly preferred."
+  , "5. Do NOT narrate tool usage or propose shell commands — only structured"
+  , "   <<<CREATE>>>/<<<EDIT>>> blocks (or ```diff blocks) are applied."
   , ""
   ]
 
@@ -398,6 +402,68 @@ utaiMessages directPrompt repoContext =
   , Message RoleUser (directPrompt <> "\n" <> repoContext)
   ]
 
+-- | Truncate UTF-8 text safely so its encoded byte length does not exceed @maxB@.
+trimDigestBytes :: Int -> Text -> Text
+trimDigestBytes maxB txt
+  | maxB <= 0 = T.empty
+  | BS.length (TE.encodeUtf8 txt) <= maxB = txt
+  | otherwise =
+      let suffix = "\n...[truncated]..."
+          target = max 0 (maxB - BS.length (TE.encodeUtf8 suffix))
+          takePrefix t
+            | T.null t = T.empty
+            | BS.length (TE.encodeUtf8 t) <= target = t
+            | otherwise = takePrefix (T.dropEnd (max 1 (T.length t `div` 8)) t)
+      in takePrefix txt <> suffix
+
+-- | Format touched file names and a compact diagnostic within a 1536-byte cap.
+formatPriorAttemptDigest :: [Text] -> Text -> Text
+formatPriorAttemptDigest touched diag =
+  let header = if null touched
+        then "Touched files: (none)"
+        else "Touched files: " <> T.intercalate ", " touched
+      combined = header <> "\n\n" <> diag
+  in trimDigestBytes 1536 combined
+
+-- | Render guarantee contracts cleanly for prompt sections.
+renderGuaranteeSection :: TaskPacket -> [Text]
+renderGuaranteeSection pkt =
+  let gs = packetGuaranteeContract pkt
+  in if null gs
+       then []
+       else ["", "## Guarantee Contract"] ++ map ("- " <>) gs
+
+-- | Discover package directories across both 2-level (@packages/<pkg>@) and
+-- 3-level (@packages/<component>/<pkg>@) layouts, matching @targetPackages@
+-- (or returning all discovered packages when @targetPackages@ is empty).
+discoverPackageDirs :: FilePath -> [Text] -> IO [FilePath]
+discoverPackageDirs wtDir targetPkgs = do
+  let pkgRoot = wtDir </> "packages"
+  hasPkgRoot <- doesDirectoryExist pkgRoot
+  topEntries <- if hasPkgRoot then listDirectory pkgRoot else pure []
+  let pkgTargets = map T.unpack targetPkgs
+      matchesTarget dirPath =
+        null pkgTargets || takeFileName dirPath `elem` pkgTargets
+  candidates <- fmap concat $ forM topEntries $ \compOrPkg -> do
+    let lvl2 = pkgRoot </> compOrPkg
+    isDir2 <- doesDirectoryExist lvl2
+    if not isDir2
+      then pure []
+      else do
+        subEntries <- listDirectory lvl2
+        let hasCabal2 = any (".cabal" `isSuffixOf`) subEntries
+        lvl3Dirs <- fmap concat $ forM subEntries $ \sub -> do
+          let lvl3 = lvl2 </> sub
+          isDir3 <- doesDirectoryExist lvl3
+          if not isDir3
+            then pure []
+            else do
+              sub3 <- listDirectory lvl3
+              pure [lvl3 | any (".cabal" `isSuffixOf`) sub3]
+        pure $ [lvl2 | hasCabal2] ++ lvl3Dirs
+  let filtered = filter matchesTarget candidates
+  pure (nub filtered)
+
 -- | Construct worker prompt using default 'ToolAgentPrompt' mode.
 buildWorkerPrompt :: TaskPacket -> Text
 buildWorkerPrompt = buildWorkerPromptWithMode ToolAgentPrompt
@@ -405,7 +471,7 @@ buildWorkerPrompt = buildWorkerPromptWithMode ToolAgentPrompt
 -- | Construct structured prompt markdown tailored for agentic tools or direct diff synthesis.
 buildWorkerPromptWithMode :: PromptMode -> TaskPacket -> Text
 buildWorkerPromptWithMode mode packet =
-  let baseLines =
+  let headerLines =
         [ "# Autonomous Task Packet: " <> packetTitle packet
         , ""
         , "## Packet Identifier"
@@ -418,12 +484,19 @@ buildWorkerPromptWithMode mode packet =
         , ""
         , "## Task Specification"
         , packetDescription packet
-        , ""
-        , "## Task Packet Blueprint"
-        , "```yaml"
-        , packetRawYaml packet
-        , "```"
-        , ""
+        ]
+      blueprintLines = case mode of
+        DirectDiffPrompt -> renderGuaranteeSection packet
+        ToolAgentPrompt  ->
+          renderGuaranteeSection packet ++
+          [ ""
+          , "## Task Packet Blueprint"
+          , "```yaml"
+          , packetRawYaml packet
+          , "```"
+          ]
+      invariantsLines =
+        [ ""
         , "## Operational Invariants & Ground Rules"
         , "1. Strict Worktree Isolation: Target paths are evaluated inside an isolated git worktree branch."
         , "2. GHC2024 & Zero Warnings: All Haskell code MUST compile cleanly with -Wall -Werror."
@@ -434,6 +507,7 @@ buildWorkerPromptWithMode mode packet =
         , "   - Comment Density: CLOC comments must remain >= 25.0%. Include comprehensive Haddock headers on all exposed modules."
         , "   - Total Functions: Strictly total. Use pattern-matching, Data.Maybe, or uncons rather than partial operations."
         ]
+      baseLines = headerLines ++ blueprintLines ++ invariantsLines
       modeLines = case mode of
         ToolAgentPrompt ->
           [ "4. Zero-Token Progressive Code Navigation:"
@@ -456,9 +530,9 @@ buildWorkerPromptWithMode mode packet =
           let gateList = if null (packetVerificationCmds packet)
                 then ["cabal v2-build / cabal v2-test"]
                 else packetVerificationCmds packet
-          in [ "4. Verification Contract: The runner executes the following verification gates after applying your diff:"
+          in [ "4. Verification Contract: The runner executes the following verification gates after applying your changes:"
              , "   " <> T.intercalate " ; " gateList
-             , "5. Direct-Diff Synthesis Only: Work exclusively from the verbatim repository files provided below and emit complete ```diff blocks as instructed in the system prompt."
+             , "5. Structured Block Synthesis: Emit `<<<CREATE path>>>...<<<END>>>` for new files and `<<<EDIT path>>>` (`<<<SEARCH>>>`...`<<<REPLACE>>>`...`<<<END>>>`) for existing files as instructed in the system prompt."
              ]
   in T.unlines (baseLines ++ modeLines)
 
@@ -467,52 +541,71 @@ buildRepairPrompt :: TaskPacket -> Text -> Int -> Int -> Text
 buildRepairPrompt = buildRepairPromptWithMode ToolAgentPrompt
 
 -- | Construct structured prompt markdown for repairing a failed verification attempt.
+-- Always retains @packetDescription@ and @packetGuaranteeContract@ alongside a
+-- <= 1536-byte prior-attempt digest so stateless @utai@ retries never lose the spec.
 buildRepairPromptWithMode :: PromptMode -> TaskPacket -> Text -> Int -> Int -> Text
 buildRepairPromptWithMode mode packet errorOutput attempt maxAtt =
-  let isApplyFail = "failed to apply" `T.isInfixOf` errorOutput
-      ctxLine = if isApplyFail
-        then "The previous attempt's diff failed to apply. The runner rolled the worktree back to its pre-attempt state — your next response must contain the COMPLETE corrected diff, not just the failing file."
-        else "The previous implementation attempt left verification or compilation errors. Work from the verbatim files provided below to emit a complete corrected diff."
-      directives = case (mode, isApplyFail) of
+  let isApplyFail = "failed to apply" `T.isInfixOf` errorOutput || "<<<SEARCH>>>" `T.isInfixOf` errorOutput || "ANTI_STUB_REJECT" `T.isInfixOf` errorOutput
+      digest = trimDigestBytes 1536 errorOutput
+      ctxLine = case (mode, isApplyFail) of
+        (DirectDiffPrompt, True) ->
+          "The previous attempt's blocks/diff failed validation or could not be applied cleanly. The worktree was rolled back — emit complete <<<CREATE>>>/<<<EDIT>>> blocks satisfying the full specification below."
+        (DirectDiffPrompt, False) ->
+          "The previous implementation attempt left compilation or verification errors. Review the prior attempt digest and emit updated <<<CREATE>>>/<<<EDIT>>> blocks satisfying the full specification below."
         (_, True) ->
-          [ "1. Diagnose why the diff could not be applied (path prefixes, headers, or hunk context) and repair the DIFF ITSELF. Keep the same implementation changes; only fix how they are expressed as a diff."
-          , "2. Headers: EXISTING files MUST use exactly `--- a/<repo-relative path>` and `+++ b/<repo-relative path>`; NEW files MUST use `--- /dev/null` and `+++ b/<repo-relative path>`. NEVER emit an existing file as a new file, and NEVER drop a leading directory component (e.g. `packages/`) from a path."
-          , "3. One fenced ```diff block per changed file; include EVERY changed file (source, .cabal files, tests, re-exports) — the blocks are concatenated and applied."
-          , "4. Context lines must match the existing file content exactly; keep hunks small and self-contained."
-          , "5. Conclude cleanly: once the corrected diff is emitted, output your summary and exit."
+          "The previous attempt's diff failed to apply. The runner rolled the worktree back to its pre-attempt state — your next response must contain the COMPLETE corrected diff, not just the failing file."
+        (_, False) ->
+          "The previous implementation attempt left verification or compilation errors. Work from the verbatim files provided below to emit a complete corrected change."
+      guarantees =
+        if null (packetGuaranteeContract packet)
+          then ["- Satisfy all compilation, -Wall, and verification commands cleanly."]
+          else map ("- " <>) (packetGuaranteeContract packet)
+      specSections =
+        [ ""
+        , "## Task Specification"
+        , packetDescription packet
+        , ""
+        , "## Guarantee Contract"
+        ] ++ guarantees
+      directives = case (mode, isApplyFail) of
+        (DirectDiffPrompt, True) ->
+          [ "1. Fix why the block/diff or anti-stubbing check failed while fulfilling EVERY requirement in Task Specification & Guarantee Contract above."
+          , "2. Use `<<<CREATE relative/path>>>` ... `<<<END>>>` for new files and `<<<EDIT relative/path>>>` (`<<<SEARCH>>>` ... `<<<REPLACE>>>` ... `<<<END>>>`) for existing files (exact substring match)."
+          , "3. Ensure new src/ .hs modules have >= 15 real implementation lines and zero stub/undefined bodies."
           ]
         (DirectDiffPrompt, False) ->
-          [ "1. Diagnose and fix the specific compilation, type mismatch, import, or test failure errors shown above."
-          , "2. Strict Quality Gates: keep GHC2024 -Wall -Werror clean, zero HLint hints, unique Tagref anchors, and CLOC comments >= 25%."
-          , "3. Emit the complete updated changes strictly as fenced ```diff blocks matching the verbatim files provided below."
+          [ "1. Diagnose and fix the compilation, type mismatch, import, or test errors shown in the digest while satisfying Task Specification & Guarantee Contract above."
+          , "2. Strict Quality Gates: keep GHC2024 -Wall clean, zero HLint hints, unique Tagref anchors, and CLOC comments >= 25%."
+          , "3. Emit complete updated `<<<CREATE>>>` / `<<<EDIT>>>` blocks (or valid unified diff if using fallback)."
+          ]
+        (ToolAgentPrompt, True) ->
+          [ "1. Diagnose why the diff could not be applied and repair the patch format."
+          , "2. Headers: EXISTING files use `--- a/<path>` / `+++ b/<path>`; NEW files use `--- /dev/null` / `+++ b/<path>`."
+          , "3. Conclude cleanly once corrected."
           ]
         (ToolAgentPrompt, False) ->
           [ "1. Diagnose and fix the specific compilation, type mismatch, import, or test failure errors shown above."
           , "2. DO NOT delete or recreate files from scratch unless necessary — apply targeted edits to the existing codebase."
-          , "3. Strict Quality Gates:"
-          , "   - Fix HLint suggestions (eta-reduction, redundant lambdas, unused language extensions)."
-          , "   - Tagref: Ensure anchor [tag:name] is unique; citations in source must use [ref:name]."
-          , "   - Comment Density: Maintain CLOC comments >= 25%."
-          , "4. Zero-Token Progressive Code Navigation:"
-          , "   - Use tags to check definitions: `grep -w \"^<Symbol>\" tags`"
-          , "   - Test compilation directly via `cabal v2-build`."
-          , "5. Verification Pre-requisite: Before finishing, verify that your implementation builds"
-          , "   and passes tests via `cabal v2-build` and `cabal v2-test`."
-          , "6. Conclude cleanly: Once code is in place and verified, output your summary and exit."
+          , "3. Strict Quality Gates: fix HLint suggestions, keep Tagref anchors unique, and maintain CLOC comments >= 25%."
+          , "4. Zero-Token Progressive Code Navigation: use `grep -w \"^<Symbol>\" tags` and test via `cabal v2-build` / `cabal v2-test`."
+          , "5. Conclude cleanly once code is in place and verified."
           ]
-  in T.unlines
-    ([ "# Autonomous Task Repair: " <> packetTitle packet <> " (Attempt " <> T.pack (show attempt) <> "/" <> T.pack (show maxAtt) <> ")"
-     , ""
-     , "## Packet Identifier"
-     , packetId packet
-     , ""
-     , "## Context"
-     , ctxLine
-     , ""
-     , "## Error Output From Previous Attempt"
-     , "```"
-     , errorOutput
-     , "```"
-     , ""
-     , "## Repair Directives"
-     ] ++ directives)
+  in T.unlines $
+       [ "# Autonomous Task Repair: " <> packetTitle packet <> " (Attempt " <> T.pack (show attempt) <> "/" <> T.pack (show maxAtt) <> ")"
+       , ""
+       , "## Packet Identifier"
+       , packetId packet
+       , ""
+       , "## Context"
+       , ctxLine
+       ]
+       ++ specSections
+       ++ [ ""
+          , "## Prior Attempt Digest"
+          , "```"
+          , digest
+          , "```"
+          , ""
+          , "## Repair Directives"
+          ]
+       ++ directives

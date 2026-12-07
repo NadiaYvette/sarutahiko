@@ -43,6 +43,9 @@ module Yamaarashi.Flow.Router
   , scoreCandidate
   , selectCandidates
   , ensureFallbackAnchor
+  , canonicalModelId
+  , computeStepTimeoutSec
+  , queryModelStepTimeoutSec
 
     -- * Pool Status CLI Rendering
   , renderPoolStatusText
@@ -66,7 +69,7 @@ import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as BSL
 import Data.Int (Int64)
-import Data.List (partition, sortBy)
+import Data.List (partition, sort, sortBy)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Ord (Down (..), comparing)
@@ -367,7 +370,7 @@ classifyThrottleError gw modelId domain mStatus errTxt =
                let dur = if "per-day" `T.isInfixOf` lower then 3600 else 60
                in Just (Level1GatewayAccount domain, dur, False, "level1_gateway_429:" <> domain)
              else if is429
-               then Just (Level2ModelPool gw modelId, 60, False, "level2_model_429:" <> modelId)
+               then Just (Level2ModelPool gw modelId, 300, False, "level2_model_429:" <> modelId)
                else if is5xx
                  then Just (Level2ModelPool gw modelId, 60, False, "level2_upstream_5xx:" <> modelId)
                  else if isTimeout
@@ -507,6 +510,64 @@ readCatalogCandidates dbPath = do
             <*> SQLite.columnDouble stmt 9
             <*> SQLite.columnDouble stmt 10
           collect stmt (r : acc)
+
+-- | Normalize a model identifier to its canonical upstream family by stripping
+-- leading gateway prefixes such as @kilo/@, @openrouter/@, or @ollama/@.
+canonicalModelId :: Text -> Text
+canonicalModelId raw =
+  let t = T.toLower (T.strip raw)
+      prefixes = ["kilo/", "openrouter/", "ollama/", "omniroute/", "opencode/"]
+      stripOne x = case filter (`T.isPrefixOf` x) prefixes of
+        (p:_) -> T.drop (T.length p) x
+        []    -> x
+  in stripOne t
+
+-- | Compute dynamic @T_step@ HTTP timeout (seconds) from observed successful
+-- @callWallMs@ latencies. Local Ollama keeps a >= 600s floor; remote SaaS
+-- clamps @round(2.5 * p90_sec)@ to @[60, 240]@ (defaulting to 120s when < 3 samples).
+computeStepTimeoutSec :: Text -> [Int] -> Int
+computeStepTimeoutSec gw wallMsSamples =
+  let valid = sort [w | w <- wallMsSamples, w > 0]
+      n = length valid
+      isLocal = T.toLower gw == "ollama" || "ollama/" `T.isPrefixOf` T.toLower gw
+      p90Sec =
+        if n == 0
+          then 120.0
+          else
+            let idx = min (n - 1) ((9 * n - 1) `div` 10)
+                p90Ms = valid !! idx
+            in fromIntegral p90Ms / 1000.0 :: Double
+      scaled = round (2.5 * p90Sec) :: Int
+  in if isLocal
+       then if n < 3 then 600 else max 600 (min 1800 scaled)
+       else if n < 3 then 120 else max 60 (min 240 scaled)
+
+-- | Query recent successful HTTP response latencies for @(gateway, modelId)@
+-- from @executor_telemetry@ and compute its dynamic @T_step@ timeout in seconds.
+queryModelStepTimeoutSec :: FilePath -> Text -> Text -> IO Int
+queryModelStepTimeoutSec dbPath gw modelId = do
+  let key = gw <> "/" <> modelId
+  eSamples <- try @SomeException $ withDb dbPath $ \db -> do
+    stmt <- SQLite.prepare db
+      "SELECT wall_ms FROM executor_telemetry \
+      \WHERE actual_executor = 'utai' AND provider_model = ? \
+      \AND outcome IN ('pass', 'gate_fail') AND wall_ms > 0 \
+      \ORDER BY id DESC LIMIT 20;"
+    SQLite.bind stmt [SQLite.SQLText key]
+    rows <- collectInts stmt []
+    SQLite.finalize stmt
+    pure rows
+  pure $ case eSamples of
+    Left _   -> computeStepTimeoutSec gw []
+    Right xs -> computeStepTimeoutSec gw xs
+  where
+    collectInts stmt acc = do
+      res <- SQLite.step stmt
+      case res of
+        SQLite.Done -> pure (reverse acc)
+        SQLite.Row -> do
+          v <- fromIntegral <$> SQLite.columnInt64 stmt 0
+          collectInts stmt (v : acc)
 
 -- | Read per-model empirical telemetry from @executor_telemetry@ (if table exists).
 readModelTelemetryMap :: FilePath -> IO (Map.Map Text ModelTelemetryStats)

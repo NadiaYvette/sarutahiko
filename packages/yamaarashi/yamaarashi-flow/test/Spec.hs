@@ -41,12 +41,13 @@ import qualified Data.ByteString.Lazy as BSL
 import qualified Data.Text.Encoding as TE
 import qualified Yamaarashi.Daemon.Control as Ctl
 import qualified Yamaarashi.Daemon.Store as Store
+import ExtraSpecs (extraSpecs)
 
 main :: IO ()
 main = setLocaleEncoding utf8 >> defaultMain tests
 
 tests :: TestTree
-tests = testGroup "Yamaarashi Flow Scheduler"
+tests = testGroup "Yamaarashi Flow Scheduler" $
   [ testProperty "Mid-run resumption: pre-cached A & B skipped, only C runs" prop_resumption
   , testProperty "Early cutoff: identical output hash prunes downstream nodes" prop_early_cutoff
   , testProperty "Dependency change: changed output forces downstream re-execution" prop_dependency_change
@@ -79,7 +80,7 @@ tests = testGroup "Yamaarashi Flow Scheduler"
   , testProperty "Tier-0 admission gate rejects >80 KB prompt in 0 turns with NEEDS_SUBDIVISION and undead state" prop_tier0_oversized_admission
   , testProperty "WorkDAG abort -> undead blocks downstream, revive -> pending, replace splices [A->B->C] & rejects invalid transitions" prop_workdag_abort_revive_replace
   , testProperty "DirectDiffPrompt forbids interactive tool directives, RoleSystem separates diff protocol, and NEEDS_SUBDIVISION prefix is unique" prop_direct_diff_prompt_and_rolesystem
-  ]
+  ] ++ extraSpecs
 
 -- | 3-step pipeline: nodeA -> nodeB -> nodeC
 nodeA, nodeB, nodeC :: TaskNode
@@ -960,6 +961,8 @@ prop_tier0_oversized_admission = withTests 1 $ property $ do
           , PacketCodec.packetPertMostLikely = 1
           , PacketCodec.packetDependsOn = []
           , PacketCodec.packetArcId = Just "ARC-BIG"
+          , PacketCodec.packetAssumeContract = []
+          , PacketCodec.packetGuaranteeContract = []
           }
     res <- WorkDAG.enforceTier2Admission dbPath bigPkt "/tmp/repo" "PKT-BIG.dhall" WorkDAG.defaultAdmissionPolicy 90000 1
     case res of
@@ -1092,6 +1095,8 @@ prop_direct_diff_prompt_and_rolesystem = withTests 1 $ property $ do
         , PacketCodec.packetPertMostLikely = 1
         , PacketCodec.packetDependsOn = []
         , PacketCodec.packetArcId = Just "ARC-BOOT"
+        , PacketCodec.packetAssumeContract = []
+        , PacketCodec.packetGuaranteeContract = []
         }
       direct = Proc.buildWorkerPromptWithMode Proc.DirectDiffPrompt samplePkt
       repair = Proc.buildRepairPromptWithMode Proc.DirectDiffPrompt samplePkt "compile error" 2 3

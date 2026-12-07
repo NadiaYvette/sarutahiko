@@ -72,6 +72,8 @@ data TaskPacket = TaskPacket
   , packetPertMostLikely    :: !Int
   , packetDependsOn         :: ![Text]
   , packetArcId             :: !(Maybe Text)
+  , packetAssumeContract    :: ![Text]
+  , packetGuaranteeContract :: ![Text]
   } deriving (Show, Eq)
 
 -- | Check whether a file is a .gpatch bundle.
@@ -133,6 +135,8 @@ decodePacketResilient path
                 , packetPertMostLikely    = 4
                 , packetDependsOn         = []
                 , packetArcId             = Nothing
+                , packetAssumeContract    = []
+                , packetGuaranteeContract = []
                 }
           pure (packet, Just path)
   | otherwise = do
@@ -231,6 +235,8 @@ decodePacketResilient path
                       _                     -> 4
                     _ -> 4
                   pArcId = let a = extractTxt "arcId" in if T.null a then Nothing else Just a
+                  pAssumeContract = extractListKey "assumeContract" ++ extractListKey "assume_contract"
+                  pGuaranteeContract = extractListKey "guaranteeContract" ++ extractListKey "guarantee_contract"
                   pAttachments = case KM.lookup "attachments" obj of
                     Just (Aeson.Array arr) ->
                       [ (T.unpack relPath, payload, ow)
@@ -277,6 +283,8 @@ decodePacketResilient path
                     , packetPertMostLikely    = pPert
                     , packetDependsOn         = pDependsOn
                     , packetArcId             = pArcId
+                    , packetAssumeContract    = pAssumeContract
+                    , packetGuaranteeContract = pGuaranteeContract
                     }
               pure (pkt, Nothing)
             _ -> fallbackYaml path content
@@ -361,4 +369,6 @@ parseBasicYaml fallbackId txt =
     , packetPertMostLikely    = pPert
     , packetDependsOn         = pDependsOn
     , packetArcId             = pArcId
+    , packetAssumeContract    = extractList "assumeContract" ++ extractList "assume_contract"
+    , packetGuaranteeContract = extractList "guaranteeContract" ++ extractList "guarantee_contract"
     }

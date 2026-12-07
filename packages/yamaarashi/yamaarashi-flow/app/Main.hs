@@ -22,10 +22,11 @@ import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BSL
 import Data.Int (Int64)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
-import Data.List (isPrefixOf, isSuffixOf, sortBy)
+import Data.List (isPrefixOf, isSuffixOf, sort, sortBy)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Ord (comparing)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -72,6 +73,7 @@ import Utai
   , ollamaProfile
   )
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import qualified Yamaarashi.Flow.PatchBlocks as PatchBlocks
 import qualified Yamaarashi.Flow.Process as Proc
 import qualified Yamaarashi.Flow.Router as Router
 import qualified Yamaarashi.Flow.WorkDAG as WorkDAG
@@ -926,6 +928,17 @@ runAutoHeal wtDir errOutput = do
       let healed = exitCode == ExitSuccess && not (T.isInfixOf "Applied 0 automated repairs" outText)
       pure healed
 
+-- | Parse optional @path:lo-hi@ line-range suffix on a seed entry.
+parseSeedRef :: FilePath -> (FilePath, Maybe (Int, Int))
+parseSeedRef raw =
+  case break (== ':') (reverse raw) of
+    (revRange, ':' : revPath)
+      | (loStr, '-' : hiStr) <- break (== '-') (reverse revRange)
+      , Just lo <- readMaybe loStr
+      , Just hi <- readMaybe hiStr
+      , lo >= 1 && hi >= lo -> (reverse revPath, Just (lo, hi))
+    _ -> (raw, Nothing)
+
 -- | Mount verbatim code seeds directly into the isolated worktree directory.
 mountSeedFiles :: FilePath -> TaskPacket -> IO ()
 mountSeedFiles wtDir packet = do
@@ -946,16 +959,17 @@ mountSeedFiles wtDir packet = do
   if not (null explicitSeeds)
     then do
       putStrLn $ "=== [yamaarashi-exec] Mounting " ++ show (length explicitSeeds) ++ " verbatim seed file(s) into worktree ==="
-      forM_ explicitSeeds $ \seedPath -> do
-        let baseName = takeFileName seedPath
+      forM_ explicitSeeds $ \seedSpec -> do
+        let (seedPath, _) = parseSeedRef seedSpec
+            baseName = takeFileName seedPath
         exists <- doesFileExist seedPath
         if exists
           then do
             let destDir = wtDir </> "seeds"
             createDirectoryIfMissing True destDir
             copyFile seedPath (destDir </> baseName)
-            putStrLn $ "  -> Mounted seed: " ++ baseName
-          else putStrLn $ "  [WARN] Explicit seed file not found: " ++ seedPath
+            putStrLn $ "  -> Mounted seed: " ++ seedSpec
+          else putStrLn $ "  [WARN] Explicit seed file not found: " ++ seedSpec
     else do
       plansSeedsDir <- getSeedsDir
       plansSeedsExist <- doesDirectoryExist plansSeedsDir
@@ -979,10 +993,11 @@ data StepMeta = StepMeta
   , smTokensIn       :: !(Maybe Int64)
   , smTokensOut      :: !(Maybe Int64)
   , smCallWallMs     :: !(Maybe Int64)
+  , smTouchedFiles   :: ![Text]
   }
 
 mkSimpleMeta :: Text -> ExecutionOrigin -> Maybe Text -> StepMeta
-mkSimpleMeta exec origin mReason = StepMeta exec Nothing origin mReason Nothing Nothing Nothing
+mkSimpleMeta exec origin mReason = StepMeta exec Nothing origin mReason Nothing Nothing Nothing []
 
 deriveArcId :: Text -> Text
 deriveArcId tId =
@@ -1185,8 +1200,15 @@ runTaskPacketWithOpts opts path = do
           putStrLn "=== [yamaarashi-exec] Seeded cabal.project.local into isolated worktree ==="
         hasDistNewstyle <- doesDirectoryExist (repoRoot </> "dist-newstyle")
         when hasDistNewstyle $ do
-          _ <- runProcess (proc "ln" ["-s", repoRoot </> "dist-newstyle", worktreeDir </> "dist-newstyle"])
-          putStrLn "=== [yamaarashi-exec] Shared dist-newstyle into isolated worktree ==="
+          let srcDist = repoRoot </> "dist-newstyle"
+              dstDist = worktreeDir </> "dist-newstyle"
+          cpRes <- Proc.runBoundedProc abortVar 120 (proc "cp" ["-a", "--reflink=auto", srcDist, dstDist])
+          case cpRes of
+            Proc.ProcExited ExitSuccess _ _ ->
+              putStrLn "=== [yamaarashi-exec] CoW-cloned dist-newstyle into isolated worktree (--reflink=auto) ==="
+            _ -> do
+              _ <- try @SomeException (removeDirectoryRecursive dstDist)
+              putStrLn "=== [yamaarashi-exec] dist-newstyle CoW clone failed; falling back to isolated worktree builddir ==="
         hasDonors <- doesDirectoryExist (repoRoot </> "donors")
         when hasDonors $ do
           _ <- runProcess (proc "ln" ["-s", repoRoot </> "donors", worktreeDir </> "donors"])
@@ -1265,10 +1287,41 @@ runTaskPacketWithOpts opts path = do
                     , etTokensOut         = smTokensOut meta
                     }
               recordExecutorTelemetry dbPath row
-            loop attempt mRepairPrompt = do
+            isTransportFailure errTxt =
+              let isCodeOrProto =
+                    "failed to apply" `T.isInfixOf` errTxt
+                    || "ANTI_STUB_REJECT" `T.isInfixOf` errTxt
+                    || "<<<SEARCH>>>" `T.isInfixOf` errTxt
+                    || "<<<EDIT" `T.isInfixOf` errTxt
+                    || "<<<CREATE" `T.isInfixOf` errTxt
+                    || "Unclosed" `T.isInfixOf` errTxt
+                    || "Invalid relative patch path" `T.isInfixOf` errTxt
+                    || "contained no ```diff" `T.isInfixOf` errTxt
+              in not isCodeOrProto &&
+                 ( "invocation failed" `T.isInfixOf` errTxt
+                 || "invocation exceeded" `T.isInfixOf` errTxt
+                 || "timeout" `T.isInfixOf` T.toLower errTxt
+                 || "429" `T.isInfixOf` errTxt
+                 || "Rate Limit" `T.isInfixOf` errTxt
+                 || "Empty 200" `T.isInfixOf` errTxt
+                 || "No eligible utai candidates" `T.isInfixOf` errTxt
+                 )
+            maxTransportRetries = 4 :: Int
+            runTimedVerification repAtt = do
+              touchProgress ("verifying:" <> T.pack (show repAtt))
+              tBStart <- getMonotonicTimeNSec
+              vRes <- runVerificationGate runtime wtDir packet
+              tBEnd <- getMonotonicTimeNSec
+              let buildWallMs = max 1 (fromIntegral ((tBEnd - tBStart) `div` 1000000) :: Int64)
+              logEvent dbPath (packetId packet) "VERIFICATION_TIMING"
+                ("t_local_build_ms=" <> T.pack (show buildWallMs) <> " attempt=" <> T.pack (show repAtt))
+              putStrLn $ "=== [yamaarashi-exec] Local verification timing: t_local_build_ms=" ++ show buildWallMs ++ " ==="
+              pure vRes
+
+            loop attempt transportRetry lastTouched mRepairPrompt = do
               throwIfAborted runtime
-              putStrLn $ "=== [yamaarashi-exec] Execution Cycle " ++ show attempt ++ " of " ++ show maxAttempts ++ " ==="
-              logEvent dbPath (packetId packet) "STEP_STARTED" ("Attempt " <> T.pack (show attempt) <> " started")
+              putStrLn $ "=== [yamaarashi-exec] Execution Cycle " ++ show attempt ++ " of " ++ show maxAttempts ++ " (transport retry " ++ show transportRetry ++ "/" ++ show maxTransportRetries ++ ") ==="
+              logEvent dbPath (packetId packet) "STEP_STARTED" ("Attempt " <> T.pack (show attempt) <> " started (transport_retry=" <> T.pack (show transportRetry) <> ")")
               tStart <- getMonotonicTimeNSec
               mExecRes <- executeTaskStep runtime opts wtDir packet dbPath mRepairPrompt attempt
               mPostExecAbort <- readTVarIO abortVar
@@ -1281,29 +1334,39 @@ runTaskPacketWithOpts opts path = do
               case mExecRes of
                 Left (stepErr, meta) -> do
                   diffLines <- countDiffLines wtDir
-                  let errOutcome =
+                  let touchedNow = if null (smTouchedFiles meta) then lastTouched else smTouchedFiles meta
+                      errOutcome =
                         if "Rate Limit" `T.isInfixOf` stepErr || "429" `T.isInfixOf` stepErr
                           then OutcomeRateLimited
                           else OutcomeExecError
                   recordRow attempt meta errOutcome (smFallbackReason meta) tStart diffLines
                   putStrLn $ "=== [yamaarashi-exec] Task step failed on attempt " ++ show attempt ++ ": " ++ T.unpack stepErr
                   logEvent dbPath (packetId packet) "STEP_FAILED" stepErr
-                  touchProgress ("step_err:" <> T.take 200 stepErr)
-                  if attempt < maxAttempts
+                  if isTransportFailure stepErr && transportRetry < maxTransportRetries
                     then do
-                      let noOutput = "invocation failed" `T.isInfixOf` stepErr || "invocation exceeded" `T.isInfixOf` stepErr
-                          repairMode = if smActualExec meta == "utai" then Proc.DirectDiffPrompt else Proc.ToolAgentPrompt
-                      if noOutput
-                        then loop (attempt + 1) Nothing
-                        else loop (attempt + 1) (Just (Proc.buildRepairPromptWithMode repairMode packet stepErr (attempt + 1) maxAttempts))
-                    else throwIO (userError $ "Task execution failed after " ++ show maxAttempts ++ " attempts: " ++ T.unpack stepErr)
+                      putStrLn $ "=== [yamaarashi-exec] Transport failure detected; retrying without consuming repair budget (" ++ show (transportRetry + 1) ++ "/" ++ show maxTransportRetries ++ ") ==="
+                      logEvent dbPath (packetId packet) "TRANSPORT_RETRY" ("retry=" <> T.pack (show (transportRetry + 1)) <> " reason=" <> T.take 200 stepErr)
+                      threadDelay 5000000
+                      loop attempt (transportRetry + 1) touchedNow mRepairPrompt
+                    else do
+                      touchProgress ("step_err:" <> T.take 200 stepErr)
+                      if attempt < maxAttempts
+                        then do
+                          let noOutput = isTransportFailure stepErr
+                              repairMode = if smActualExec meta == "utai" then Proc.DirectDiffPrompt else Proc.ToolAgentPrompt
+                              digest = Proc.formatPriorAttemptDigest touchedNow stepErr
+                          if noOutput
+                            then loop (attempt + 1) 0 touchedNow mRepairPrompt
+                            else loop (attempt + 1) 0 touchedNow (Just (Proc.buildRepairPromptWithMode repairMode packet digest (attempt + 1) maxAttempts))
+                        else throwIO (userError $ "Task execution failed after " ++ show maxAttempts ++ " attempts: " ++ T.unpack stepErr)
                 Right meta -> do
                   let actualExec = smActualExec meta
+                      touchedNow = if null (smTouchedFiles meta) then lastTouched else smTouchedFiles meta
                   touchProgress ("applied:" <> T.pack (show attempt))
                   logEvent dbPath (packetId packet) "STEP_EXECUTED" ("Modifications applied successfully via " <> actualExec <> " (attempt " <> T.pack (show attempt) <> ")")
                   putStrLn "=== [yamaarashi-exec] Running verification gate ==="
                   logEvent dbPath (packetId packet) "VERIFICATION_STARTED" ("Verification for attempt " <> T.pack (show attempt))
-                  vRes <- runVerificationGate runtime wtDir packet
+                  vRes <- runTimedVerification attempt
                   throwIfAborted runtime
                   diffLines <- countDiffLines wtDir
                   case vRes of
@@ -1325,7 +1388,7 @@ runTaskPacketWithOpts opts path = do
                             then do
                               putStrLn "=== [yamaarashi-exec] Auto-heal applied fixes! Re-verifying gate... ==="
                               logEvent dbPath (packetId packet) "AUTOHEAL_APPLIED" "Applied mechanical fixes via hls-autoheal"
-                              vRes2 <- runVerificationGate runtime wtDir packet
+                              vRes2 <- runTimedVerification attempt
                               throwIfAborted runtime
                               case vRes2 of
                                 Right () -> do
@@ -1344,8 +1407,9 @@ runTaskPacketWithOpts opts path = do
                                     else do
                                       putStrLn $ "=== [yamaarashi-exec] Verification still failed after auto-heal. Initiating repair cycle (" ++ show (attempt + 1) ++ "/" ++ show maxAttempts ++ ") ==="
                                       let repairMode = if actualExec == "utai" then Proc.DirectDiffPrompt else Proc.ToolAgentPrompt
-                                          nextPrompt = Proc.buildRepairPromptWithMode repairMode packet verifyErr2 (attempt + 1) maxAttempts
-                                      loop (attempt + 1) (Just nextPrompt)
+                                          digest = Proc.formatPriorAttemptDigest touchedNow verifyErr2
+                                          nextPrompt = Proc.buildRepairPromptWithMode repairMode packet digest (attempt + 1) maxAttempts
+                                      loop (attempt + 1) 0 touchedNow (Just nextPrompt)
                             else do
                               if actualExec `elem` ["script", "yaegi", "go", "inline"]
                                 then do
@@ -1354,12 +1418,13 @@ runTaskPacketWithOpts opts path = do
                                 else do
                                   putStrLn $ "=== [yamaarashi-exec] Initiating repair cycle (" ++ show (attempt + 1) ++ "/" ++ show maxAttempts ++ ") ==="
                                   let repairMode = if actualExec == "utai" then Proc.DirectDiffPrompt else Proc.ToolAgentPrompt
-                                      nextPrompt = Proc.buildRepairPromptWithMode repairMode packet verifyErr (attempt + 1) maxAttempts
-                                  loop (attempt + 1) (Just nextPrompt)
+                                      digest = Proc.formatPriorAttemptDigest touchedNow verifyErr
+                                      nextPrompt = Proc.buildRepairPromptWithMode repairMode packet digest (attempt + 1) maxAttempts
+                                  loop (attempt + 1) 0 touchedNow (Just nextPrompt)
                         else throwIO (userError $ "Task failed verification after " ++ show maxAttempts ++ " attempts:\n" ++ T.unpack verifyErr)
 
             executeAndCommit = do
-              stepMeta <- loop 1 Nothing
+              stepMeta <- loop 1 0 [] Nothing
               throwIfAborted runtime
 
               -- Step 2.5: Strip ephemeral paths before commit
@@ -1462,7 +1527,7 @@ executeTaskStep rt opts wtDir packet dbPath mRepairPrompt attempt = do
         res <- action
         pure $ case res of
           Left err   -> Left (err, mkSimpleMeta exec origin mReason)
-          Right name -> Right (StepMeta name (packetModel packet) origin mReason Nothing Nothing Nothing)
+          Right name -> Right (StepMeta name (packetModel packet) origin mReason Nothing Nothing Nothing [])
   case tId of
     "fix-kogaki-wire-lexer-nonempty" -> do
       putStrLn "  -> Applying Kogaki.Wire.Json.Lexer safe non-empty refactoring..."
@@ -1648,67 +1713,98 @@ sanityDiff txt = T.unlines (go False (T.lines txt))
           in newHeader : body ++ go inNew rest
       | otherwise = l : go inNew ls
 
--- | Direct-connexion context: the model cannot list or open files, so the
--- runner embeds a bounded inventory of the worktree (packages, .cabal files,
--- source/test trees, top-level scripts) plus verbatim contents of the
--- packet's target files and the nearest dependency cabals. Without this
--- the model invents its own layout instead of matching the repository.
-buildUtaiContext :: FilePath -> TaskPacket -> IO Text
-buildUtaiContext wtDir packet = do
+-- | Direct-connexion context returning @(renderedContext, treeBytes, seedsBytes)@.
+-- Supports both 2-level (@packages/<pkg>@) and 3-level (@packages/<comp>/<pkg>@)
+-- layouts, lists compact file paths + line counts only (never blind raw dumps),
+-- and embeds only explicit @packetSeedFiles@ (supporting @path:lo-hi@ slices).
+buildUtaiContextDetailed :: FilePath -> TaskPacket -> IO (Text, Int, Int)
+buildUtaiContextDetailed wtDir packet = do
   let pkgs = packetPackages packet
-      pkgFilter p = p `elem` map T.unpack pkgs
-      rel p = if take (length wtDir + 1) p == wtDir ++ "/"
+      rel p = if (wtDir ++ "/") `isPrefixOf` p
                 then drop (length wtDir + 1) p
                 else p
-  pkgDirs <- filter (\p -> length p > 0) <$> safeList (wtDir </> "packages")
-  srcEntries <- mapM (\pd -> (pd,) <$> safeList (wtDir </> "packages" </> pd)) pkgDirs
+      extractImportHeader ls =
+        let top = take 40 ls
+            findEnd idx [] = idx
+            findEnd idx (x:xs)
+              | T.null (T.strip x) && idx > 0 = idx
+              | otherwise = findEnd (idx + 1) xs
+            endIdx = findEnd 0 top
+        in take (if endIdx > 0 then endIdx else min 20 (length top)) top
+      renderSeedEntry spStr = do
+        let (seedRel, mRange) = parseSeedRef spStr
+            fp = wtDir </> seedRel
+        ex <- doesFileExist fp
+        if not ex
+          then pure []
+          else do
+            txt <- TIO.readFile fp
+            case mRange of
+              Nothing -> pure ["--- FILE: " <> T.pack seedRel <> " ---", txt]
+              Just (lo, hi) ->
+                let allLs = T.lines txt
+                    totalL = length allLs
+                    loC = max 1 lo
+                    hiC = min totalL hi
+                    sliceLs = [ T.pack (show n) <> ": " <> l | (n, l) <- drop (loC - 1) (take hiC (zip [1 :: Int ..] allLs)) ]
+                    hdr = extractImportHeader allLs
+                    body =
+                      if loC <= length hdr + 1
+                        then sliceLs
+                        else hdr ++ ["... [lines truncated] ..."] ++ sliceLs
+                in pure
+                     [ "--- SLICE: " <> T.pack spStr <> " (of " <> T.pack (show totalL) <> " lines) ---"
+                     , T.unlines body
+                     ]
+
+  discoveredPkgDirs <- Proc.discoverPackageDirs wtDir pkgs
+  let fallbackScanDirs = map (wtDir </>) ["sublibs", "src", "app", "test"]
+  existingFallbacks <- filterM doesDirectoryExist fallbackScanDirs
+  let indexRoots = if null discoveredPkgDirs then existingFallbacks else discoveredPkgDirs
+  pkgFiles <- fmap (sort . concat) $ forM indexRoots $ \dir -> walkFiles dir 6
+  indexedLines <- forM (take 200 pkgFiles) $ \f -> do
+    eBs <- try @SomeException (BS.readFile f)
+    let nLines = case eBs of
+          Right bs -> length (BSC.lines bs)
+          Left _   -> 0
+    pure ("  " <> T.pack (rel f) <> " (" <> T.pack (show nLines) <> " lines)")
+
+  pkgDirs <- safeList (wtDir </> "packages")
   scriptEntries <- safeList (wtDir </> "scripts")
   topLevel <- safeList wtDir
-  seedEntries <- fmap concat $ forM (packetSeedFiles packet) $ \spStr -> do
-    let fp = wtDir </> spStr
-    ex <- doesFileExist fp
-    if ex
-      then do
-        t <- TIO.readFile fp
-        pure ["--- FILE: " <> T.pack spStr <> " ---", t]
-      else pure []
-  targetPackLines <- mapM (\pd -> do
-    let cab = wtDir </> "packages" </> pd
-    fs <- safeList cab
-    let cabalFiles = filter (\f -> ".cabal" `T.isSuffixOf` T.pack f) fs
-    cabalEntries <- mapM (\f -> do
-      t <- TIO.readFile (cab </> f)
-      pure ["--- packages/" <> T.pack pd <> "/" <> T.pack f <> " ---", t]) cabalFiles
-    srcFiles <- walkFiles (cab </> "src") 5
-    testFiles <- walkFiles (cab </> "test") 5
-    srcFileEntries <- mapM (\f -> do
-      t <- TIO.readFile f
-      pure ["--- FILE: " <> T.pack (rel f) <> " ---", t]) (take 40 (srcFiles ++ testFiles))
-    pure (concat cabalEntries ++ concat srcFileEntries)) [p | p <- pkgDirs, pkgFilter p]
-  let treeLines = concatMap (\(pd, fs) -> map (\f -> "packages/" ++ pd ++ "/" ++ rel f) fs) srcEntries
+  seedChunks <- forM (packetSeedFiles packet) renderSeedEntry
+  let seedEntries = concat seedChunks
       scriptsLine = unwords (map rel (take 200 scriptEntries))
       topLine = unwords (map rel (take 100 topLevel))
-      cabalSection = seedEntries ++ concat targetPackLines
-  return $ T.unlines $ concat
-    [ [ "## Repository Context (embedded; you cannot browse the worktree)"
-      , ""
-      , "Target packages: " <> (if null pkgs then T.pack "(all)" else T.intercalate ", " pkgs)
-      , "Package directories: " <> T.pack (unwords pkgDirs)
-      , ""
-      , "### Files under packages/ (one level per package)"
-      ]
-    , take 300 (map T.pack treeLines)
-    , [ ""
-      , "### scripts/tasks/"
-      , T.pack scriptsLine
-      , ""
-      , "### Top level"
-      , T.pack topLine
-      , ""
-      , "### Target package files (verbatim; these are the ONLY files you may diff against)"
-      ]
-    , cabalSection
-    ]
+      pkgDirIndex = map (T.pack . ("packages/" ++)) (sort pkgDirs)
+      treeText = T.unlines $ concat
+        [ [ "## Repository Context (embedded; you cannot browse the worktree)"
+          , ""
+          , "Target packages: " <> (if null pkgs then T.pack "(all)" else T.intercalate ", " pkgs)
+          , "Discovered package roots: " <> T.intercalate ", " (map (T.pack . rel) discoveredPkgDirs)
+          , ""
+          , "### Target package file index (paths + line counts; new files via <<<CREATE>>> allowed)"
+          ]
+        , if null indexedLines then ["  (none)"] else indexedLines
+        , [ ""
+          , "### Top-level package components"
+          ]
+        , take 100 pkgDirIndex
+        , [ ""
+          , "### scripts/tasks/"
+          , T.pack scriptsLine
+          , ""
+          , "### Top level"
+          , T.pack topLine
+          ]
+        ]
+      seedsHeader = if null seedEntries
+        then ""
+        else T.unlines (["", "### Mounted Seed Files (verbatim / sliced; use <<<CREATE>>> for new files, <<<EDIT>>> for existing files)"] ++ seedEntries)
+      fullCtx = treeText <> seedsHeader
+      treeB = BS.length (TE.encodeUtf8 treeText)
+      seedsB = BS.length (TE.encodeUtf8 seedsHeader)
+  pure (fullCtx, treeB, seedsB)
   where
     safeList :: FilePath -> IO [FilePath]
     safeList p = do
@@ -1719,13 +1815,16 @@ buildUtaiContext wtDir packet = do
       | d <= 0 = pure []
       | otherwise = do
           entries <- safeList root
-          mapM walk1 entries >>= pure . concat
-      where walk1 name = do
-              let p = root </> name
-              isDir <- doesDirectoryExist p
-              if isDir
-                then walkFiles p (d - 1)
-                else pure [p]  -- include all files; read happens at embed time
+          fmap concat $ mapM (walk1 root d) entries
+    walk1 :: FilePath -> Int -> FilePath -> IO [FilePath]
+    walk1 root d name
+      | name == ".git" || name == "dist-newstyle" = pure []
+      | otherwise = do
+          let p = root </> name
+          isDir <- doesDirectoryExist p
+          if isDir
+            then walkFiles p (d - 1)
+            else pure [p]
 
 -- | Resolve a ProviderProfile for a given gateway name and model.
 profileForCandidate :: Text -> Text -> IO ProviderProfile
@@ -1763,14 +1862,22 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
       basePrompt = case mRepairPrompt of
         Just rp -> rp
         Nothing -> Proc.buildWorkerPromptWithMode Proc.DirectDiffPrompt packet
-  repoContext <- buildUtaiContext wtDir packet
+  (repoContext, treeBytes, seedsBytes) <- buildUtaiContextDetailed wtDir packet
   let messages = Proc.utaiMessages basePrompt repoContext
       promptLogContent = Proc.utaiDiffInstructions <> "\n" <> basePrompt <> "\n" <> repoContext
+      specBytes = BS.length (TE.encodeUtf8 basePrompt)
+      sysBytes = BS.length (TE.encodeUtf8 Proc.utaiDiffInstructions)
       budgetSec = maybe 600 id (packetRunBudget packet)
       niche = Router.inferTaskNiche (packetSkills packet)
       isAirgap = Router.isAirgapPacket (packetSkills packet) (packetId packet) (packetDescription packet)
       promptBytes = BS.length (TE.encodeUtf8 promptLogContent)
       seedCount = length (packetSeedFiles packet)
+
+  putStrLn $ "=== [yamaarashi-exec] Prompt profile: spec_b=" ++ show specBytes
+    ++ " seeds_b=" ++ show seedsBytes
+    ++ " tree_b=" ++ show treeBytes
+    ++ " sys_b=" ++ show sysBytes
+    ++ " total_b=" ++ show promptBytes ++ " ==="
 
   when (attempt == 1) $ do
     adm <- WorkDAG.enforceTier2Admission dbPath packet (rtRepoRoot rt) (rtPacketPath rt) (rtPolicy rt) promptBytes seedCount
@@ -1813,7 +1920,7 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
             pure outcome
 
       dispatchLoop _ _ [] lastErr = pure (Left (fromMaybe "No eligible utai candidates available" lastErr, "none", 0))
-      dispatchLoop turnIdx consecTimeouts (cand : rest) _ = do
+      dispatchLoop turnIdx timeoutFamilies (cand : rest) _ = do
         mPreAbort <- readTVarIO abortVar
         case mPreAbort of
           Just reason -> pure (Left ("Aborted: " <> reason, "aborted", 0))
@@ -1821,8 +1928,9 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
             let gw = Router.ccGateway cand
                 mid = Router.ccModelId cand
                 dom = Router.ccThrottleDomain cand
-            logEvent dbPath tId "UTAI_SPAWNED" ("Utai querying " <> gw <> "/" <> mid <> " (attempt " <> T.pack (show attempt) <> ")")
-            putStrLn $ "=== [yamaarashi-exec] Querying native Utai client (" ++ T.unpack gw ++ "/" ++ T.unpack mid ++ ", attempt " ++ show attempt ++ ") ==="
+            stepSec <- Router.queryModelStepTimeoutSec dbPath gw mid
+            logEvent dbPath tId "UTAI_SPAWNED" ("Utai querying " <> gw <> "/" <> mid <> " (attempt " <> T.pack (show attempt) <> ", step_sec=" <> T.pack (show stepSec) <> ")")
+            putStrLn $ "=== [yamaarashi-exec] Querying native Utai client (" ++ T.unpack gw ++ "/" ++ T.unpack mid ++ ", attempt " ++ show attempt ++ ", step_sec=" ++ show stepSec ++ "s) ==="
             waitMs <- Router.openrouterPaceWaitMs dbPath dom
             when (waitMs > 0) $ threadDelay (waitMs * 1000)
             nowMs <- floor . (* 1000) <$> getPOSIXTime
@@ -1835,9 +1943,11 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                   , reqOptions  = defaultModelOptions { optMaxTokens = Just 32768 }
                   }
             tCallStart <- getMonotonicTimeNSec
-            raced <- raceCallWithAbort (callOpenAIWithMetaAndTimeout 180 15 profile req)
+            raced <- raceCallWithAbort (callOpenAIWithMetaAndTimeout stepSec 15 profile req)
             tCallEnd <- getMonotonicTimeNSec
             let callWallMs = max 1 (fromIntegral ((tCallEnd - tCallStart) `div` 1000000))
+            logEvent dbPath tId "UTAI_TIMING_SAAS"
+              ("t_saas_ms=" <> T.pack (show callWallMs) <> " gw=" <> gw <> " model=" <> mid <> " attempt=" <> T.pack (show attempt))
             case raced of
               Left abortReason -> pure (Left ("Aborted: " <> abortReason, "aborted", callWallMs))
               Right (mRes, meta) -> do
@@ -1894,12 +2004,13 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                     Router.recordThrottleEvent dbPath (Router.Level2ModelPool gw mid) 86400 True reason
                     logEvent dbPath tId "UTAI_RATE_LIMITED" ("Empty 200 from " <> gw <> "/" <> mid <> "; rotating")
                     recordRateLimitedRow reason
-                    dispatchLoop (turnIdx + 1) 0 rest (Just ("Empty 200 response from " <> gw <> "/" <> mid))
+                    dispatchLoop (turnIdx + 1) Set.empty rest (Just ("Empty 200 response from " <> gw <> "/" <> mid))
                   Left err -> do
                     case Router.classifyThrottleError gw mid dom (rlHttpStatus meta) err of
                       Just (scope, durSec, isQ, reason) -> do
                         let isTimeout = "timeout" `T.isInfixOf` reason
-                            nextTimeouts = if isTimeout then consecTimeouts + 1 else 0
+                            fam = Router.canonicalModelId mid
+                            nextFamilies = if isTimeout then Set.insert fam timeoutFamilies else Set.empty
                         Router.appendTurnTrace tracePath Router.TurnTraceEntry
                           { Router.tteTurnIdx          = turnIdx
                           , Router.tteGateway          = gw
@@ -1915,12 +2026,12 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                         logEvent dbPath tId "UTAI_RATE_LIMITED" (reason <> " on " <> gw <> "/" <> mid <> "; rotating immediately")
                         putStrLn $ "=== [yamaarashi-exec] Fail-fast rotation (" ++ T.unpack reason ++ ") away from " ++ T.unpack gw ++ "/" ++ T.unpack mid ++ " ==="
                         recordRateLimitedRow reason
-                        if isTimeout && nextTimeouts >= maxConsecTimeouts
+                        if isTimeout && Set.size nextFamilies >= maxConsecTimeouts
                           then do
-                            let capErr = "Consecutive level2_timeout cap reached (" <> T.pack (show nextTimeouts) <> "/" <> T.pack (show maxConsecTimeouts) <> "): " <> err
+                            let capErr = "Consecutive level2_timeout cap reached (" <> T.pack (show (Set.size nextFamilies)) <> "/" <> T.pack (show maxConsecTimeouts) <> " unique model families): " <> err
                             logEvent dbPath tId "UTAI_TIMEOUT_CAP" capErr
                             pure (Left (capErr, gw <> "/" <> mid, callWallMs))
-                          else dispatchLoop (turnIdx + 1) nextTimeouts rest (Just err)
+                          else dispatchLoop (turnIdx + 1) nextFamilies rest (Just err)
                       Nothing -> do
                         Router.appendTurnTrace tracePath Router.TurnTraceEntry
                           { Router.tteTurnIdx          = turnIdx
@@ -1936,10 +2047,10 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                         pure (Left (err, gw <> "/" <> mid, callWallMs))
 
   tBudgetStart <- getMonotonicTimeNSec
-  mRes <- timeout (budgetSec * 1000000) (dispatchLoop 1 0 candidates Nothing)
+  mRes <- timeout (budgetSec * 1000000) (dispatchLoop 1 Set.empty candidates Nothing)
   tBudgetEnd <- getMonotonicTimeNSec
   let budgetWallMs = max 1 (fromIntegral ((tBudgetEnd - tBudgetStart) `div` 1000000))
-      baseMeta modelLabel mCallMs = StepMeta "utai" (Just modelLabel) LiveTier2Agent Nothing Nothing Nothing mCallMs
+      baseMeta modelLabel mCallMs = StepMeta "utai" (Just modelLabel) LiveTier2Agent Nothing Nothing Nothing mCallMs []
   case mRes of
     Nothing -> do
       let errMsg = "Utai invocation exceeded the packet run_budget of " <> T.pack (show budgetSec) <> "s"
@@ -1971,40 +2082,74 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
           workerLogFile = logDir </> (T.unpack tId ++ "-utai" ++ attemptSuffix ++ ".log")
       createDirectoryIfMissing True logDir
       TIO.writeFile workerLogFile (respContent resp)
-      let diffBlocks = extractDiffBlocks (respContent resp)
-      case diffBlocks of
-        [] -> do
-          let errMsg = "Utai response contained no ```diff/```patch blocks to apply (see " <> T.pack workerLogFile <> ")"
-          logEvent dbPath tId "UTAI_NO_DIFF" errMsg
-          putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
-          pure (Left (errMsg, respMeta))
-        _ -> do
-          let sections = concatMap (Proc.splitSections . sanityDiff) diffBlocks
-          normalized <- mapM (Proc.normalizeSectionPaths abortVar wtDir) sections
-          let sectionFiles = [ wtDir </> (".utai-" ++ show attempt ++ "-" ++ show i ++ ".patch") | i <- [1 .. length normalized] ]
-              cleanupPatchFiles = forM_ sectionFiles $ \sf -> void (try @SomeException (removeFile sf))
-          results <- (`finally` cleanupPatchFiles) $ do
-            rs <- mapM (\(f, s) -> Proc.applyDiffSection abortVar wtDir f s) (zip sectionFiles normalized)
-            let applied     = [ (f, p) | Right (f, p) <- rs ]
-                hasFailures = any (\r -> case r of Left _ -> True; Right _ -> False) rs
-            if not hasFailures
-              then pure ()
-              else do
-                cleanAbort <- Proc.noAbortVar
-                -- Roll back in reverse application order while patch files still exist.
-                mapM_ (\(f, p) -> Proc.rollbackDiffSection cleanAbort wtDir f p) (reverse applied)
-            pure rs
-          let failures = [ (n, e) | Left (n, e) <- results ]
-          case failures of
+      if PatchBlocks.hasPatchBlocks (respContent resp)
+        then case PatchBlocks.parsePatchBlocks (respContent resp) of
+          Left parseErr -> do
+            logEvent dbPath tId "UTAI_APPLY_FAILED" parseErr
+            putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack parseErr ++ " ==="
+            pure (Left (parseErr, respMeta))
+          Right blocks -> do
+            let touched = map T.pack [ rp | b <- blocks, let rp = case b of PatchBlocks.CreateBlock p _ -> p; PatchBlocks.EditBlock p _ -> p ]
+                metaWithFiles = respMeta { smTouchedFiles = touched }
+            applyRes <- PatchBlocks.applyPatchBlocks wtDir blocks
+            case applyRes of
+              Left err -> do
+                let evKind = if "ANTI_STUB_REJECT" `T.isPrefixOf` err then "UTAI_STUB_REJECTED" else "UTAI_APPLY_FAILED"
+                logEvent dbPath tId evKind err
+                putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack err ++ " ==="
+                pure (Left (err, metaWithFiles))
+              Right rep -> do
+                logEvent dbPath tId "UTAI_SUCCEEDED"
+                  ( "Utai returned " <> T.pack (show (T.length (respContent resp)))
+                  <> " chars; applied " <> T.pack (show (length blocks))
+                  <> " CREATE/EDIT block(s), " <> T.pack (show (PatchBlocks.barLinesChanged rep)) <> " lines"
+                  )
+                putStrLn $ "=== [yamaarashi-exec] Utai applied " ++ show (length blocks) ++ " CREATE/EDIT block(s) (" ++ show (PatchBlocks.barLinesChanged rep) ++ " lines) ==="
+                pure (Right metaWithFiles)
+        else do
+          let diffBlocks = extractDiffBlocks (respContent resp)
+          case diffBlocks of
             [] -> do
-              logEvent dbPath tId "UTAI_SUCCEEDED" ("Utai returned " <> T.pack (show (T.length (respContent resp))) <> " chars; applied " <> T.pack (show (length normalized)) <> " diff section(s)")
-              putStrLn $ "=== [yamaarashi-exec] Utai native invocation applied " ++ show (length normalized) ++ " diff section(s) ==="
-              pure (Right respMeta)
-            _ -> do
-              let errMsg = "Utai diff failed to apply (" <> T.pack (show (length failures)) <> "/" <> T.pack (show (length normalized)) <> " sections failed):\n" <> T.intercalate "\n" [ "- " <> n <> ": " <> e | (n, e) <- failures ] <> "\nWorktree rolled back to pre-attempt state; re-emit the complete corrected diff."
-              logEvent dbPath tId "UTAI_APPLY_FAILED" errMsg
+              let errMsg = "Utai response contained no <<<CREATE>>>/<<<EDIT>>> or ```diff blocks to apply (see " <> T.pack workerLogFile <> ")"
+              logEvent dbPath tId "UTAI_NO_DIFF" errMsg
               putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
               pure (Left (errMsg, respMeta))
+            _ -> do
+              let sections = concatMap (Proc.splitSections . sanityDiff) diffBlocks
+              if any PatchBlocks.hasEmptyUnifiedDiffHunk sections
+                then do
+                  let errMsg = "ANTI_STUB_REJECT: empty unified diff hunk @@ -0,0 +0,0 @@ rejected before cabal build"
+                  logEvent dbPath tId "UTAI_STUB_REJECTED" errMsg
+                  putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
+                  pure (Left (errMsg, respMeta))
+                else do
+                  normalized <- mapM (Proc.normalizeSectionPaths abortVar wtDir) sections
+                  let touched = map Proc.sectionTarget normalized
+                      metaWithFiles = respMeta { smTouchedFiles = touched }
+                      sectionFiles = [ wtDir </> (".utai-" ++ show attempt ++ "-" ++ show i ++ ".patch") | i <- [1 .. length normalized] ]
+                      cleanupPatchFiles = forM_ sectionFiles $ \sf -> void (try @SomeException (removeFile sf))
+                  results <- (`finally` cleanupPatchFiles) $ do
+                    rs <- mapM (\(f, s) -> Proc.applyDiffSection abortVar wtDir f s) (zip sectionFiles normalized)
+                    let applied     = [ (f, p) | Right (f, p) <- rs ]
+                        hasFailures = any (\r -> case r of Left _ -> True; Right _ -> False) rs
+                    if not hasFailures
+                      then pure ()
+                      else do
+                        cleanAbort <- Proc.noAbortVar
+                        -- Roll back in reverse application order while patch files still exist.
+                        mapM_ (\(f, p) -> Proc.rollbackDiffSection cleanAbort wtDir f p) (reverse applied)
+                    pure rs
+                  let failures = [ (n, e) | Left (n, e) <- results ]
+                  case failures of
+                    [] -> do
+                      logEvent dbPath tId "UTAI_SUCCEEDED" ("Utai returned " <> T.pack (show (T.length (respContent resp))) <> " chars; applied " <> T.pack (show (length normalized)) <> " diff section(s)")
+                      putStrLn $ "=== [yamaarashi-exec] Utai native invocation applied " ++ show (length normalized) ++ " diff section(s) ==="
+                      pure (Right metaWithFiles)
+                    _ -> do
+                      let errMsg = "Utai diff failed to apply (" <> T.pack (show (length failures)) <> "/" <> T.pack (show (length normalized)) <> " sections failed):\n" <> T.intercalate "\n" [ "- " <> n <> ": " <> e | (n, e) <- failures ] <> "\nWorktree rolled back to pre-attempt state; re-emit the complete corrected change."
+                      logEvent dbPath tId "UTAI_APPLY_FAILED" errMsg
+                      putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
+                      pure (Left (errMsg, metaWithFiles))
 
 -- | Execute task script in the isolated worktree with quota firewall env.
 runScriptStep :: TVar (Maybe Text) -> Int -> Bool -> FilePath -> FilePath -> IO (Either Text Text)
