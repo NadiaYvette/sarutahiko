@@ -31,6 +31,7 @@ import System.Process.Typed (proc)
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import Test.Tasty
 import Test.Tasty.Hedgehog
+import Utai (Message (..), Role (..))
 import Yamaarashi.Flow
 import qualified Yamaarashi.Flow.PacketCodec as PacketCodec
 import qualified Yamaarashi.Flow.Process as Proc
@@ -77,6 +78,7 @@ tests = testGroup "Yamaarashi Flow Scheduler"
   , testProperty "runBoundedProc kills sleeping child process group on timeout and abort in < 5s" prop_bounded_proc_group_kill
   , testProperty "Tier-0 admission gate rejects >80 KB prompt in 0 turns with NEEDS_SUBDIVISION and undead state" prop_tier0_oversized_admission
   , testProperty "WorkDAG abort -> undead blocks downstream, revive -> pending, replace splices [A->B->C] & rejects invalid transitions" prop_workdag_abort_revive_replace
+  , testProperty "DirectDiffPrompt forbids interactive tool directives, RoleSystem separates diff protocol, and NEEDS_SUBDIVISION prefix is unique" prop_direct_diff_prompt_and_rolesystem
   ]
 
 -- | 3-step pipeline: nodeA -> nodeB -> nodeC
@@ -1061,6 +1063,53 @@ prop_workdag_abort_revive_replace = withTests 1 $ property $ do
     case emptyCmdRes of
       Left _  -> pure ()
       Right _ -> error "Expected rejection for replacement packet with empty verificationCmds"
+
+prop_direct_diff_prompt_and_rolesystem :: Property
+prop_direct_diff_prompt_and_rolesystem = withTests 1 $ property $ do
+  let samplePkt = PacketCodec.TaskPacket
+        { PacketCodec.packetId = "PKT-BOOT"
+        , PacketCodec.packetTitle = "Bootstrap Prompt Check"
+        , PacketCodec.packetDescription = "Test direct diff prompt separation"
+        , PacketCodec.packetPackages = ["yamaarashi-flow"]
+        , PacketCodec.packetExecutor = "utai"
+        , PacketCodec.packetRequestedExecutor = "utai"
+        , PacketCodec.packetModel = Nothing
+        , PacketCodec.packetSkills = []
+        , PacketCodec.packetMaxTurns = Just 4
+        , PacketCodec.packetRunBudget = Just 600
+        , PacketCodec.packetMaxRepairAttempts = Just 2
+        , PacketCodec.packetAllowMetered = False
+        , PacketCodec.packetSeedFiles = []
+        , PacketCodec.packetRepo = Just "/tmp/repo"
+        , PacketCodec.packetRawYaml = "{}"
+        , PacketCodec.packetGitStrategy = Nothing
+        , PacketCodec.packetEphemeralPaths = []
+        , PacketCodec.packetSchemaVersion = Nothing
+        , PacketCodec.packetFilePath = Nothing
+        , PacketCodec.packetAttachments = []
+        , PacketCodec.packetVerificationCmds = ["cabal v2-test yamaarashi-flow"]
+        , PacketCodec.packetPriority = 1
+        , PacketCodec.packetPertMostLikely = 1
+        , PacketCodec.packetDependsOn = []
+        , PacketCodec.packetArcId = Just "ARC-BOOT"
+        }
+      direct = Proc.buildWorkerPromptWithMode Proc.DirectDiffPrompt samplePkt
+      repair = Proc.buildRepairPromptWithMode Proc.DirectDiffPrompt samplePkt "compile error" 2 3
+  forM_ ["view_file", "replace_file_content", "write_to_file", "run_command", "WaitMsBeforeAsync", "ok memory", "kioku recall", "cxf search", "tricorder status", "grep -w"] $ \forbidden -> do
+    assert (not (forbidden `T.isInfixOf` direct))
+    assert (not (forbidden `T.isInfixOf` repair))
+  case Proc.utaiMessages direct "## Context Body" of
+    [Message rSys sysTxt, Message rUsr usrTxt] -> do
+      rSys === RoleSystem
+      rUsr === RoleUser
+      assert ("Direct-Connexion Output Protocol" `T.isInfixOf` sysTxt)
+      assert ("## Context Body" `T.isInfixOf` usrTxt)
+      assert (not ("Direct-Connexion Output Protocol" `T.isInfixOf` usrTxt))
+    other -> annotateShow other >> failure
+  let formatted = WorkDAG.formatNeedsSubdivision 120000 81920 11 6
+  assert ("NEEDS_SUBDIVISION: " `T.isPrefixOf` formatted)
+  assert (not ("NEEDS_SUBDIVISION: NEEDS_SUBDIVISION:" `T.isInfixOf` formatted))
+
 
 
 

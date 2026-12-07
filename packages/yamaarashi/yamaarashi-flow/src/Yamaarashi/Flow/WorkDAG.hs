@@ -17,6 +17,7 @@ module Yamaarashi.Flow.WorkDAG
     AdmissionPolicy (..)
   , AdmissionDecision (..)
   , defaultAdmissionPolicy
+  , formatNeedsSubdivision
   , checkTier2Admission
   , enforceTier2Admission
 
@@ -89,22 +90,26 @@ data AdmissionDecision
   | AdmissionNeedsSubdivision !Text
   deriving stock (Eq, Show)
 
+-- | Format a single @NEEDS_SUBDIVISION:@ banner without duplicate prefixing.
+formatNeedsSubdivision :: Int -> Int -> Int -> Int -> Text
+formatNeedsSubdivision promptBytes maxBytes seedCount maxSeeds =
+  "NEEDS_SUBDIVISION: prompt_bytes="
+    <> T.pack (show promptBytes)
+    <> " (max="
+    <> T.pack (show maxBytes)
+    <> "), seeds="
+    <> T.pack (show seedCount)
+    <> " (max="
+    <> T.pack (show maxSeeds)
+    <> "). Subdivide packet and splice via `yamaarashi-exec replace` or pass --force-oversized."
+
 -- | Pure sizing gate rejecting oversized Tier-2 packets in 0 LLM turns.
 checkTier2Admission :: AdmissionPolicy -> Int -> Int -> AdmissionDecision
 checkTier2Admission policy promptBytes seedCount
   | apForceOversized policy = AdmissionApproved
   | promptBytes > apMaxPromptBytes policy || seedCount > apMaxSeeds policy =
       AdmissionNeedsSubdivision
-        ( "NEEDS_SUBDIVISION: prompt_bytes="
-       <> T.pack (show promptBytes)
-       <> " (max="
-       <> T.pack (show (apMaxPromptBytes policy))
-       <> "), seeds="
-       <> T.pack (show seedCount)
-       <> " (max="
-       <> T.pack (show (apMaxSeeds policy))
-       <> "). Subdivide packet and splice via `yamaarashi-exec replace` or pass --force-oversized."
-        )
+        (formatNeedsSubdivision promptBytes (apMaxPromptBytes policy) seedCount (apMaxSeeds policy))
   | otherwise = AdmissionApproved
 
 -- | Enforce Tier-0 admission control and persist @NEEDS_SUBDIVISION@ +

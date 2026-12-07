@@ -58,11 +58,9 @@ import System.Timeout (timeout)
 import Utai
   ( CompletionReq (..)
   , CompletionResp (..)
-  , Message (..)
   , ModelOptions (..)
   , ProviderProfile (..)
   , RateLimitMeta (..)
-  , Role (..)
   , Usage (..)
   , callOpenAIWithMetaAndTimeout
   , defaultModelOptions
@@ -980,10 +978,11 @@ data StepMeta = StepMeta
   , smFallbackReason :: !(Maybe Text)
   , smTokensIn       :: !(Maybe Int64)
   , smTokensOut      :: !(Maybe Int64)
+  , smCallWallMs     :: !(Maybe Int64)
   }
 
 mkSimpleMeta :: Text -> ExecutionOrigin -> Maybe Text -> StepMeta
-mkSimpleMeta exec origin mReason = StepMeta exec Nothing origin mReason Nothing Nothing
+mkSimpleMeta exec origin mReason = StepMeta exec Nothing origin mReason Nothing Nothing Nothing
 
 deriveArcId :: Text -> Text
 deriveArcId tId =
@@ -1246,7 +1245,8 @@ runTaskPacketWithOpts opts path = do
         let maxAttempts = maybe 3 id (packetMaxRepairAttempts packet)
             recordRow attempt meta outcome mReason tStart diffLines = do
               tEnd <- getMonotonicTimeNSec
-              let wallMs = fromIntegral ((tEnd - tStart) `div` 1000000)
+              let attemptWallMs = fromIntegral ((tEnd - tStart) `div` 1000000)
+                  wallMs = fromMaybe attemptWallMs (smCallWallMs meta)
                   row = ExecutorTelemetryRow
                     { etPacketId          = packetId packet
                     , etArcId             = deriveArcId (packetId packet)
@@ -1292,9 +1292,10 @@ runTaskPacketWithOpts opts path = do
                   if attempt < maxAttempts
                     then do
                       let noOutput = "invocation failed" `T.isInfixOf` stepErr || "invocation exceeded" `T.isInfixOf` stepErr
+                          repairMode = if smActualExec meta == "utai" then Proc.DirectDiffPrompt else Proc.ToolAgentPrompt
                       if noOutput
                         then loop (attempt + 1) Nothing
-                        else loop (attempt + 1) (Just (buildRepairPrompt packet stepErr (attempt + 1) maxAttempts))
+                        else loop (attempt + 1) (Just (Proc.buildRepairPromptWithMode repairMode packet stepErr (attempt + 1) maxAttempts))
                     else throwIO (userError $ "Task execution failed after " ++ show maxAttempts ++ " attempts: " ++ T.unpack stepErr)
                 Right meta -> do
                   let actualExec = smActualExec meta
@@ -1342,7 +1343,8 @@ runTaskPacketWithOpts opts path = do
                                       throwIO (userError $ "Task failed verification after " ++ show attempt ++ " attempt(s) (static script has no dynamic repair loop):\n" ++ T.unpack verifyErr2)
                                     else do
                                       putStrLn $ "=== [yamaarashi-exec] Verification still failed after auto-heal. Initiating repair cycle (" ++ show (attempt + 1) ++ "/" ++ show maxAttempts ++ ") ==="
-                                      let nextPrompt = buildRepairPrompt packet verifyErr2 (attempt + 1) maxAttempts
+                                      let repairMode = if actualExec == "utai" then Proc.DirectDiffPrompt else Proc.ToolAgentPrompt
+                                          nextPrompt = Proc.buildRepairPromptWithMode repairMode packet verifyErr2 (attempt + 1) maxAttempts
                                       loop (attempt + 1) (Just nextPrompt)
                             else do
                               if actualExec `elem` ["script", "yaegi", "go", "inline"]
@@ -1351,7 +1353,8 @@ runTaskPacketWithOpts opts path = do
                                   throwIO (userError $ "Task failed verification after " ++ show attempt ++ " attempt(s) (static script has no dynamic repair loop):\n" ++ T.unpack verifyErr)
                                 else do
                                   putStrLn $ "=== [yamaarashi-exec] Initiating repair cycle (" ++ show (attempt + 1) ++ "/" ++ show maxAttempts ++ ") ==="
-                                  let nextPrompt = buildRepairPrompt packet verifyErr (attempt + 1) maxAttempts
+                                  let repairMode = if actualExec == "utai" then Proc.DirectDiffPrompt else Proc.ToolAgentPrompt
+                                      nextPrompt = Proc.buildRepairPromptWithMode repairMode packet verifyErr (attempt + 1) maxAttempts
                                   loop (attempt + 1) (Just nextPrompt)
                         else throwIO (userError $ "Task failed verification after " ++ show maxAttempts ++ " attempts:\n" ++ T.unpack verifyErr)
 
@@ -1426,7 +1429,8 @@ runTaskPacketWithOpts opts path = do
 
         (Right () <$ executeAndCommit)
           `catch` (\(NeedsSubdivisionException reason) -> do
-            putStrLn $ "=== [yamaarashi-exec] NEEDS_SUBDIVISION: " ++ T.unpack reason ++ " ==="
+            let cleanReason = if "NEEDS_SUBDIVISION:" `T.isPrefixOf` reason then reason else "NEEDS_SUBDIVISION: " <> reason
+            putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack cleanReason ++ " ==="
             pure (Left (ExitFailure 3)))
           `catch` (\(AbortSignalException reason) -> do
             logEvent dbPath (packetId packet) "ABORT_REQUESTED" reason
@@ -1458,7 +1462,7 @@ executeTaskStep rt opts wtDir packet dbPath mRepairPrompt attempt = do
         res <- action
         pure $ case res of
           Left err   -> Left (err, mkSimpleMeta exec origin mReason)
-          Right name -> Right (StepMeta name (packetModel packet) origin mReason Nothing Nothing)
+          Right name -> Right (StepMeta name (packetModel packet) origin mReason Nothing Nothing Nothing)
   case tId of
     "fix-kogaki-wire-lexer-nonempty" -> do
       putStrLn "  -> Applying Kogaki.Wire.Json.Lexer safe non-empty refactoring..."
@@ -1528,7 +1532,7 @@ runSarutahikoStep rt wtDir packet dbPath mRepairPrompt attempt = do
   let tId = packetId packet
       promptContent = case mRepairPrompt of
         Just rp -> rp
-        Nothing -> buildWorkerPrompt packet
+        Nothing -> Proc.buildWorkerPrompt packet
       targetModel = case packetModel packet of
         Just m  -> m
         Nothing -> "mistral/codestral-latest"
@@ -1569,48 +1573,6 @@ runSarutahikoStep rt wtDir packet dbPath mRepairPrompt attempt = do
           let errMsg = "Sarutahiko execution failed with code " <> T.pack (show c) <> ":\n" <> Proc.trimErrorOutput outTxt
           logEvent dbPath tId "SARUTAHIKO_FAILED" errMsg
           pure (Left errMsg)
-
--- | Direct-connexion protocol for the Utai executor: the model has no file
--- tools, so it must emit its work as fenced unified-diff blocks which the
--- runner applies to the worktree with `git apply`.
-utaiDiffInstructions :: Text
-utaiDiffInstructions = T.unlines
-  [ ""
-  , "## Direct-Connexion Output Protocol (Utai)"
-  , ""
-  , "You are invoked as a direct (stateless) model call: you have NO file-editing"
-  , "tools. Express your entire implementation as unified diffs in fenced"
-  , "code blocks opened with ```diff (or ```patch):"
-  , ""
-  , "    ```diff"
-  , "    --- a/path/to/File.hs"
-  , "    +++ b/path/to/File.hs"
-  , "    @@ -1,2 +1,3 @@"
-  , "     context line"
-  , "    +added line"
-  , "    ```"
-  , ""
-  , "Rules:"
-  , "1. One fenced block per changed file, paths relative to the repository root."
-  , "   EXISTING files: header MUST be exactly `--- a/path/to/File.hs` and"
-  , "   `+++ b/path/to/File.hs` (no `index`, no `diff --git` lines, no timestamps)."
-  , "   NEW files (not present in the repository context): header MUST be exactly"
-  , "   `--- /dev/null` and `+++ b/path/to/NewFile.hs`."
-  , "2. NEVER create a new package, .cabal file, or top-level module. Work ONLY"
-  , "   within the existing packages named in the spec; extend their existing"
-  , "   .cabal files and source trees. Study the repository context below before"
-  , "   writing any diff; mirror its module naming and dependency conventions."
-  , "3. Context lines must match the existing file content exactly (diff -u style);"
-  , "   keep hunks small and self-contained so `git apply --recount` succeeds."
-  , "4. Emit every changed file (source, .cabal, tests, re-exports) in these blocks;"
-  , "   your response is concatenated and applied verbatim."
-  , "5. If the spec names target files that do not exist yet, still use the"
-  , "   `--- /dev/null` new-file header for them."
-  , "6. Do NOT narrate tool usage, do NOT propose shell commands, and do NOT claim"
-  , "   files were edited - the diff blocks ARE the deliverable. Nothing outside"
-  , "   the fenced blocks is applied."
-  , ""
-  ]
 
 -- | Extract unified-diff fenced blocks (```diff / ```patch) from a model response.
 extractDiffBlocks :: Text -> [Text]
@@ -1792,21 +1754,23 @@ profileForCandidate gw modelId = case gw of
       }
 
 -- | Delegate task execution directly to Utai native LLM client with
--- adaptive multi-gateway selection, Tier-0 admission control, abort racing,
--- and fail-fast 429/5xx rotation.
+-- adaptive multi-gateway selection, Tier-0 admission control, RoleSystem
+-- prompt separation, consecutive timeout capping, per-call latency tracking,
+-- abort racing, and fail-fast 429/5xx rotation.
 runUtaiStep :: ExecRuntime -> FilePath -> TaskPacket -> FilePath -> Maybe Text -> Int -> IO (Either (Text, StepMeta) StepMeta)
 runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
   let tId = packetId packet
       abortVar = rtAbortVar rt
       basePrompt = case mRepairPrompt of
         Just rp -> rp
-        Nothing -> buildWorkerPrompt packet
+        Nothing -> Proc.buildWorkerPromptWithMode Proc.DirectDiffPrompt packet
   repoContext <- buildUtaiContext wtDir packet
-  let promptContent = basePrompt <> "\n" <> repoContext <> utaiDiffInstructions
+  let messages = Proc.utaiMessages basePrompt repoContext
+      promptLogContent = Proc.utaiDiffInstructions <> "\n" <> basePrompt <> "\n" <> repoContext
       budgetSec = maybe 600 id (packetRunBudget packet)
       niche = Router.inferTaskNiche (packetSkills packet)
       isAirgap = Router.isAirgapPacket (packetSkills packet) (packetId packet) (packetDescription packet)
-      promptBytes = BS.length (TE.encodeUtf8 promptContent)
+      promptBytes = BS.length (TE.encodeUtf8 promptLogContent)
       seedCount = length (packetSeedFiles packet)
 
   when (attempt == 1) $ do
@@ -1814,8 +1778,12 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
     case adm of
       Right () -> pure ()
       Left reason -> do
-        putStrLn $ "=== [yamaarashi-exec] Tier-0 Admission REJECTED " ++ T.unpack tId ++ ": " ++ T.unpack reason ++ " ==="
-        throwIO (NeedsSubdivisionException reason)
+        let cleanReason = if "NEEDS_SUBDIVISION:" `T.isPrefixOf` reason then reason else "NEEDS_SUBDIVISION: " <> reason
+        putStrLn $ "=== [yamaarashi-exec] Tier-0 Admission REJECTED " ++ T.unpack tId ++ ": " ++ T.unpack cleanReason ++ " ==="
+        throwIO (NeedsSubdivisionException cleanReason)
+
+  mMaxConsecEnv <- lookupEnv "YAMA_MAX_CONSEC_TIMEOUTS"
+  let maxConsecTimeouts = fromMaybe (2 :: Int) (mMaxConsecEnv >>= readMaybe)
 
   candidates <- case packetModel packet of
     Just m -> pure [Router.CatalogCandidate "omniroute" m "omniroute:explicit" 128000 True False "EXPLICIT" 0 0.7 0.7 0.7]
@@ -1824,7 +1792,7 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
   let logDir0 = takeDirectory dbPath </> "logs"
       tracePath = Router.traceFilePath (takeDirectory (takeDirectory dbPath)) tId attempt
   createDirectoryIfMissing True logDir0
-  TIO.writeFile (logDir0 </> (T.unpack tId ++ "-utai-attempt" ++ show attempt ++ "-prompt.md")) promptContent
+  TIO.writeFile (logDir0 </> (T.unpack tId ++ "-utai-attempt" ++ show attempt ++ "-prompt.md")) promptLogContent
 
   let raceCallWithAbort action = do
         preAbort <- readTVarIO abortVar
@@ -1845,11 +1813,11 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
             outcome <- takeMVar resVar `finally` (killThread watchTid >> killThread callTid)
             pure outcome
 
-      dispatchLoop _ [] lastErr = pure (Left (fromMaybe "No eligible utai candidates available" lastErr, "none"))
-      dispatchLoop turnIdx (cand : rest) _ = do
+      dispatchLoop _ _ [] lastErr = pure (Left (fromMaybe "No eligible utai candidates available" lastErr, "none", 0))
+      dispatchLoop turnIdx consecTimeouts (cand : rest) _ = do
         mPreAbort <- readTVarIO abortVar
         case mPreAbort of
-          Just reason -> pure (Left ("Aborted: " <> reason, "aborted"))
+          Just reason -> pure (Left ("Aborted: " <> reason, "aborted", 0))
           Nothing -> do
             let gw = Router.ccGateway cand
                 mid = Router.ccModelId cand
@@ -1863,17 +1831,17 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
             profile <- profileForCandidate gw mid
             let req = CompletionReq
                   { reqModel    = mid
-                  , reqMessages = [Message RoleUser promptContent]
+                  , reqMessages = messages
                   , reqTools    = []
                   , reqOptions  = defaultModelOptions { optMaxTokens = Just 32768 }
                   }
             tCallStart <- getMonotonicTimeNSec
             raced <- raceCallWithAbort (callOpenAIWithMetaAndTimeout 180 15 profile req)
+            tCallEnd <- getMonotonicTimeNSec
+            let callWallMs = max 1 (fromIntegral ((tCallEnd - tCallStart) `div` 1000000))
             case raced of
-              Left abortReason -> pure (Left ("Aborted: " <> abortReason, "aborted"))
+              Left abortReason -> pure (Left ("Aborted: " <> abortReason, "aborted", callWallMs))
               Right (mRes, meta) -> do
-                tCallEnd <- getMonotonicTimeNSec
-                let callWallMs = max 1 (fromIntegral ((tCallEnd - tCallStart) `div` 1000000))
                 when (meta /= mempty) $ do
                   Store.initDaemonStore dbPath
                   void $ Lease.recordRateLimitMeta dbPath gw (rlRetryAfterSec meta) (rlRemainingReq meta)
@@ -1910,7 +1878,7 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                       , Router.tteToolCalls        = []
                       , Router.tteFilesMutated     = []
                       }
-                    pure (Right (gw <> "/" <> mid, resp))
+                    pure (Right (gw <> "/" <> mid, resp, callWallMs))
                   Right _ -> do
                     let reason = "fail_empty_200"
                     Router.appendTurnTrace tracePath Router.TurnTraceEntry
@@ -1927,10 +1895,12 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                     Router.recordThrottleEvent dbPath (Router.Level2ModelPool gw mid) 86400 True reason
                     logEvent dbPath tId "UTAI_RATE_LIMITED" ("Empty 200 from " <> gw <> "/" <> mid <> "; rotating")
                     recordRateLimitedRow reason
-                    dispatchLoop (turnIdx + 1) rest (Just ("Empty 200 response from " <> gw <> "/" <> mid))
+                    dispatchLoop (turnIdx + 1) 0 rest (Just ("Empty 200 response from " <> gw <> "/" <> mid))
                   Left err -> do
                     case Router.classifyThrottleError gw mid dom (rlHttpStatus meta) err of
                       Just (scope, durSec, isQ, reason) -> do
+                        let isTimeout = "timeout" `T.isInfixOf` reason
+                            nextTimeouts = if isTimeout then consecTimeouts + 1 else 0
                         Router.appendTurnTrace tracePath Router.TurnTraceEntry
                           { Router.tteTurnIdx          = turnIdx
                           , Router.tteGateway          = gw
@@ -1938,7 +1908,7 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                           , Router.tteTurnMs           = callWallMs
                           , Router.ttePromptTokens     = 0
                           , Router.tteCompletionTokens = 0
-                          , Router.tteFinishReason     = if "timeout" `T.isInfixOf` reason then "timeout" else "http_error"
+                          , Router.tteFinishReason     = if isTimeout then "timeout" else "http_error"
                           , Router.tteToolCalls        = []
                           , Router.tteFilesMutated     = []
                           }
@@ -1946,7 +1916,12 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                         logEvent dbPath tId "UTAI_RATE_LIMITED" (reason <> " on " <> gw <> "/" <> mid <> "; rotating immediately")
                         putStrLn $ "=== [yamaarashi-exec] Fail-fast rotation (" ++ T.unpack reason ++ ") away from " ++ T.unpack gw ++ "/" ++ T.unpack mid ++ " ==="
                         recordRateLimitedRow reason
-                        dispatchLoop (turnIdx + 1) rest (Just err)
+                        if isTimeout && nextTimeouts >= maxConsecTimeouts
+                          then do
+                            let capErr = "Consecutive level2_timeout cap reached (" <> T.pack (show nextTimeouts) <> "/" <> T.pack (show maxConsecTimeouts) <> "): " <> err
+                            logEvent dbPath tId "UTAI_TIMEOUT_CAP" capErr
+                            pure (Left (capErr, gw <> "/" <> mid, callWallMs))
+                          else dispatchLoop (turnIdx + 1) nextTimeouts rest (Just err)
                       Nothing -> do
                         Router.appendTurnTrace tracePath Router.TurnTraceEntry
                           { Router.tteTurnIdx          = turnIdx
@@ -1959,13 +1934,13 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                           , Router.tteToolCalls        = []
                           , Router.tteFilesMutated     = []
                           }
-                        pure (Left (err, gw <> "/" <> mid))
+                        pure (Left (err, gw <> "/" <> mid, callWallMs))
 
   tBudgetStart <- getMonotonicTimeNSec
-  mRes <- timeout (budgetSec * 1000000) (dispatchLoop 1 candidates Nothing)
+  mRes <- timeout (budgetSec * 1000000) (dispatchLoop 1 0 candidates Nothing)
   tBudgetEnd <- getMonotonicTimeNSec
   let budgetWallMs = max 1 (fromIntegral ((tBudgetEnd - tBudgetStart) `div` 1000000))
-      baseMeta modelLabel = StepMeta "utai" (Just modelLabel) LiveTier2Agent Nothing Nothing Nothing
+      baseMeta modelLabel mCallMs = StepMeta "utai" (Just modelLabel) LiveTier2Agent Nothing Nothing Nothing mCallMs
   case mRes of
     Nothing -> do
       let errMsg = "Utai invocation exceeded the packet run_budget of " <> T.pack (show budgetSec) <> "s"
@@ -1981,14 +1956,14 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
         , Router.tteFilesMutated     = []
         }
       logEvent dbPath tId "UTAI_TIMEOUT" errMsg
-      pure (Left (errMsg, baseMeta "timeout"))
-    Just (Left (err, modelLabel)) -> do
+      pure (Left (errMsg, baseMeta "timeout" (Just budgetWallMs)))
+    Just (Left (err, modelLabel, callWallMs)) -> do
       let errMsg = "Utai invocation failed: " <> err
       logEvent dbPath tId "UTAI_FAILED" errMsg
-      pure (Left (errMsg, baseMeta modelLabel))
-    Just (Right (modelLabel, resp)) -> do
+      pure (Left (errMsg, baseMeta modelLabel (Just callWallMs)))
+    Just (Right (modelLabel, resp, callWallMs)) -> do
       let usage = respUsage resp
-          respMeta = (baseMeta modelLabel)
+          respMeta = (baseMeta modelLabel (Just callWallMs))
             { smTokensIn  = Just (fromIntegral (usageInputTokens usage))
             , smTokensOut = Just (fromIntegral (usageOutputTokens usage))
             }
@@ -2149,7 +2124,7 @@ runHermesStep abortVar wtDir packet dbPath mRepairPrompt attempt = do
           promptFile = wtDir </> ".worker-task-prompt.md"
           promptContent = case mRepairPrompt of
             Just rp -> rp
-            Nothing -> buildWorkerPrompt packet
+            Nothing -> Proc.buildWorkerPrompt packet
           budgetSec = maybe 900 id (packetRunBudget packet)
           logDir = takeDirectory dbPath </> "logs"
           attemptSuffix = if attempt > 1 then "-attempt" ++ show attempt else ""
@@ -2197,100 +2172,6 @@ runHermesStep abortVar wtDir packet dbPath mRepairPrompt attempt = do
               let errMsg = "Hermes execution failed with exit code " ++ show code ++ " (see " ++ workerLogFile ++ ")"
               logEvent dbPath tId "HERMES_FAILED" (T.pack errMsg)
               pure (Left $ T.pack errMsg)
-
--- | Construct structured prompt markdown for the spawned leaf worker.
-buildWorkerPrompt :: TaskPacket -> Text
-buildWorkerPrompt packet = T.unlines
-  [ "# Autonomous Task Packet: " <> packetTitle packet
-  , ""
-  , "## Packet Identifier"
-  , packetId packet
-  , ""
-  , "## Target Packages"
-  , if null (packetPackages packet)
-      then "All repository packages"
-      else T.intercalate ", " (packetPackages packet)
-  , ""
-  , "## Task Specification"
-  , packetDescription packet
-  , ""
-  , "## Task Packet Blueprint"
-  , "```yaml"
-  , packetRawYaml packet
-  , "```"
-  , ""
-  , "## Operational Invariants & Ground Rules"
-  , "1. Strict Worktree Isolation: You are operating inside an isolated git worktree branch."
-  , "   Do NOT attempt to cd outside this directory or modify parent repos."
-  , "2. GHC2024 & Zero Warnings: All Haskell code MUST compile cleanly with -Wall -Werror."
-  , "   Avoid unused imports, incomplete patterns, or partial functions (no head, tail, fromJust, !!)."
-  , "3. Strict Quality Gates (Zero Hints / Zero Breakages):"
-  , "   - HLint: Must pass with 0 hints/warnings (avoid redundant lambdas, un-eta-reduced wrappers, unused pragmas)."
-  , "   - Tagref: Must pass 100% resolve. Every [ref:<name>] must match an existing anchor; DO NOT duplicate [tag:<name>] anchors."
-  , "   - Comment Density: CLOC comments must remain >= 25.0%. Include comprehensive Haddock headers on all exposed modules."
-  , "   - Total Functions: Strictly total. Use pattern-matching, Data.Maybe, or uncons rather than partial operations."
-  , "4. Zero-Token Progressive Code Navigation:"
-  , "   - Use tags to jump to symbol definitions instantly (<15 tokens): `grep -w \"^<Symbol>\" tags`"
-  , "   - Use `ok memory search <query>` to retrieve institutional facts, constraints, and past bug remedies in <50 tokens."
-  , "   - Use `kioku recall <query> --namespace-wide yamaarashi` to query cross-session architectural memory."
-  , "   - Use `cxf search <query>` to query local SQLite FTS5 BM25 ranked context packs from Contextful."
-  , "   - Use `tricorder status --json` or `status(wait: true)` to get JSON compiler diagnostics in <50 tokens."
-  , "   - Never dump whole 500-line source modules; view targeted slices with start/end lines."
-  , "5. Non-Interactive Execution: You are running non-interactively in batch print mode."
-  , "   Apply required file edits directly using file tools (view_file, replace_file_content, write_to_file)."
-  , "   When running commands with run_command, always set WaitMsBeforeAsync to 10000 so commands execute synchronously."
-  , "   Never idle waiting for notifications."
-  , "6. Verification Pre-requisite: Before finishing, verify that your implementation builds"
-  , "   and passes tests via `cabal v2-build -j20 --semaphore` and verification scripts."
-  , "7. Institutional Learning: If you discover an invariant or non-obvious bug fix, record it with `ok memory remember \"<lesson>\"` so future workers inherit the knowledge."
-  , "8. Conclude cleanly: Once code is in place and verified, output your summary and exit."
-  ]
-
--- | Construct structured prompt markdown for repairing a failed verification attempt.
-buildRepairPrompt :: TaskPacket -> Text -> Int -> Int -> Text
-buildRepairPrompt packet errorOutput attempt maxAtt =
-  let isApplyFail = "failed to apply" `T.isInfixOf` errorOutput
-      ctxLine = if isApplyFail
-        then "The previous attempt's diff failed to apply. The runner rolled the worktree back to its pre-attempt state — your next response must contain the COMPLETE corrected diff, not just the failing file."
-        else "The previous implementation attempt left verification or compilation errors in the worktree. All files created so far are preserved in your current working directory."
-      directives = if isApplyFail
-        then
-          [ "1. Diagnose why the diff could not be applied (path prefixes, headers, or hunk context) and repair the DIFF ITSELF. Keep the same implementation changes; only fix how they are expressed as a diff."
-          , "2. Headers: EXISTING files MUST use exactly `--- a/<repo-relative path>` and `+++ b/<repo-relative path>`; NEW files MUST use `--- /dev/null` and `+++ b/<repo-relative path>`. NEVER emit an existing file as a new file, and NEVER drop a leading directory component (e.g. `packages/`) from a path."
-          , "3. One fenced ```diff block per changed file; include EVERY changed file (source, .cabal files, tests, re-exports) — the blocks are concatenated and applied."
-          , "4. Context lines must match the existing file content exactly; keep hunks small and self-contained."
-          , "5. Conclude cleanly: once the corrected diff is emitted, output your summary and exit."
-          ]
-        else
-          [ "1. Diagnose and fix the specific compilation, type mismatch, import, or test failure errors shown above."
-          , "2. DO NOT delete or recreate files from scratch unless necessary — apply targeted edits to the existing codebase."
-          , "3. Strict Quality Gates:"
-          , "   - Fix HLint suggestions (eta-reduction, redundant lambdas, unused language extensions)."
-          , "   - Tagref: Ensure anchor [tag:name] is unique; citations in source must use [ref:name]."
-          , "   - Comment Density: Maintain CLOC comments >= 25%."
-          , "4. Zero-Token Progressive Code Navigation:"
-          , "   - Use tags to check definitions: `grep -w \"^<Symbol>\" tags`"
-          , "   - Test compilation directly via `cabal v2-build`."
-          , "5. Verification Pre-requisite: Before finishing, verify that your implementation builds"
-          , "   and passes tests via `cabal v2-build` and `cabal v2-test`."
-          , "6. Conclude cleanly: Once code is in place and verified, output your summary and exit."
-          ]
-  in T.unlines
-    ([ "# Autonomous Task Repair: " <> packetTitle packet <> " (Attempt " <> T.pack (show attempt) <> "/" <> T.pack (show maxAtt) <> ")"
-     , ""
-     , "## Packet Identifier"
-     , packetId packet
-     , ""
-     , "## Context"
-     , ctxLine
-     , ""
-     , "## Error Output From Previous Attempt"
-     , "```"
-     , errorOutput
-     , "```"
-     , ""
-     , "## Repair Directives"
-     ] ++ directives)
 
 -- | Verification gate: builds packages, runs tests, and audits code.
 -- Returns Right () on success, or Left errorOutput on failure.

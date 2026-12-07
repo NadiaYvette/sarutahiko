@@ -20,6 +20,13 @@ module Yamaarashi.Flow.Process
   , normalizeSectionPaths
   , applyDiffSection
   , rollbackDiffSection
+  , PromptMode (..)
+  , utaiDiffInstructions
+  , utaiMessages
+  , buildWorkerPrompt
+  , buildWorkerPromptWithMode
+  , buildRepairPrompt
+  , buildRepairPromptWithMode
   ) where
 
 import Control.Concurrent
@@ -78,6 +85,8 @@ import System.Process.Typed
   , waitExitCode
   )
 import System.Timeout (timeout)
+import Utai (Message (..), Role (..))
+import Yamaarashi.Flow.PacketCodec (TaskPacket (..))
 
 -- | Outcome of running a bounded child process group.
 data BoundedProcResult
@@ -333,3 +342,177 @@ rollbackDiffSection abortVar wtDir patchFile (tool, lvl) = do
   _ <- runBoundedProc abortVar 30 (proc "find" [wtDir, "-name", ".git", "-prune", "-o", "-name", "*.rej", "-delete"])
   _ <- runBoundedProc abortVar 30 (proc "find" [wtDir, "-name", ".git", "-prune", "-o", "-name", "*.orig", "-delete"])
   pure ()
+
+-- | Prompt execution capability mode distinguishing tool-equipped agent runs
+-- from stateless direct unified-diff calls.
+data PromptMode
+  = ToolAgentPrompt
+  | DirectDiffPrompt
+  deriving (Eq, Show)
+
+-- | Direct-connexion protocol for the Utai executor sent in 'RoleSystem'.
+utaiDiffInstructions :: Text
+utaiDiffInstructions = T.unlines
+  [ ""
+  , "## Direct-Connexion Output Protocol (Utai)"
+  , ""
+  , "You are invoked as a direct (stateless) model call: you have NO file-editing"
+  , "or shell tools. Express your entire implementation as unified diffs in fenced"
+  , "code blocks opened with ```diff (or ```patch):"
+  , ""
+  , "    ```diff"
+  , "    --- a/path/to/File.hs"
+  , "    +++ b/path/to/File.hs"
+  , "    @@ -1,2 +1,3 @@"
+  , "     context line"
+  , "    +added line"
+  , "    ```"
+  , ""
+  , "Rules:"
+  , "1. One fenced block per changed file, paths relative to the repository root."
+  , "   EXISTING files: header MUST be exactly `--- a/path/to/File.hs` and"
+  , "   `+++ b/path/to/File.hs` (no `index`, no `diff --git` lines, no timestamps)."
+  , "   NEW files (not present in the repository context): header MUST be exactly"
+  , "   `--- /dev/null` and `+++ b/path/to/NewFile.hs`."
+  , "2. NEVER create a new package, .cabal file, or top-level module. Work ONLY"
+  , "   within the existing packages named in the spec; extend their existing"
+  , "   .cabal files and source trees. Study the repository context below before"
+  , "   writing any diff; mirror its module naming and dependency conventions."
+  , "3. Context lines must match the existing file content exactly (diff -u style);"
+  , "   keep hunks small and self-contained so `git apply --recount` succeeds."
+  , "4. Emit every changed file (source, .cabal, tests, re-exports) in these blocks;"
+  , "   your response is concatenated and applied verbatim."
+  , "5. If the spec names target files that do not exist yet, still use the"
+  , "   `--- /dev/null` new-file header for them."
+  , "6. Do NOT narrate tool usage, do NOT propose shell commands, and do NOT claim"
+  , "   files were edited - the diff blocks ARE the deliverable. Nothing outside"
+  , "   the fenced blocks is applied."
+  , ""
+  ]
+
+-- | Construct the two-message Utai request separating the diff protocol
+-- ('RoleSystem') from the packet specification and repository context ('RoleUser').
+utaiMessages :: Text -> Text -> [Message]
+utaiMessages directPrompt repoContext =
+  [ Message RoleSystem utaiDiffInstructions
+  , Message RoleUser (directPrompt <> "\n" <> repoContext)
+  ]
+
+-- | Construct worker prompt using default 'ToolAgentPrompt' mode.
+buildWorkerPrompt :: TaskPacket -> Text
+buildWorkerPrompt = buildWorkerPromptWithMode ToolAgentPrompt
+
+-- | Construct structured prompt markdown tailored for agentic tools or direct diff synthesis.
+buildWorkerPromptWithMode :: PromptMode -> TaskPacket -> Text
+buildWorkerPromptWithMode mode packet =
+  let baseLines =
+        [ "# Autonomous Task Packet: " <> packetTitle packet
+        , ""
+        , "## Packet Identifier"
+        , packetId packet
+        , ""
+        , "## Target Packages"
+        , if null (packetPackages packet)
+            then "All repository packages"
+            else T.intercalate ", " (packetPackages packet)
+        , ""
+        , "## Task Specification"
+        , packetDescription packet
+        , ""
+        , "## Task Packet Blueprint"
+        , "```yaml"
+        , packetRawYaml packet
+        , "```"
+        , ""
+        , "## Operational Invariants & Ground Rules"
+        , "1. Strict Worktree Isolation: Target paths are evaluated inside an isolated git worktree branch."
+        , "2. GHC2024 & Zero Warnings: All Haskell code MUST compile cleanly with -Wall -Werror."
+        , "   Avoid unused imports, incomplete patterns, or partial functions (no head, tail, fromJust, !!)."
+        , "3. Strict Quality Gates (Zero Hints / Zero Breakages):"
+        , "   - HLint: Must pass with 0 hints/warnings (avoid redundant lambdas, un-eta-reduced wrappers, unused pragmas)."
+        , "   - Tagref: Must pass 100% resolve. Every [ref:<name>] must match an existing anchor; DO NOT duplicate [tag:<name>] anchors."
+        , "   - Comment Density: CLOC comments must remain >= 25.0%. Include comprehensive Haddock headers on all exposed modules."
+        , "   - Total Functions: Strictly total. Use pattern-matching, Data.Maybe, or uncons rather than partial operations."
+        ]
+      modeLines = case mode of
+        ToolAgentPrompt ->
+          [ "4. Zero-Token Progressive Code Navigation:"
+          , "   - Use tags to jump to symbol definitions instantly (<15 tokens): `grep -w \"^<Symbol>\" tags`"
+          , "   - Use `ok memory search <query>` to retrieve institutional facts, constraints, and past bug remedies in <50 tokens."
+          , "   - Use `kioku recall <query> --namespace-wide yamaarashi` to query cross-session architectural memory."
+          , "   - Use `cxf search <query>` to query local SQLite FTS5 BM25 ranked context packs from Contextful."
+          , "   - Use `tricorder status --json` or `status(wait: true)` to get JSON compiler diagnostics in <50 tokens."
+          , "   - Never dump whole 500-line source modules; view targeted slices with start/end lines."
+          , "5. Non-Interactive Execution: You are running non-interactively in batch print mode."
+          , "   Apply required file edits directly using file tools (view_file, replace_file_content, write_to_file)."
+          , "   When running commands with run_command, always set WaitMsBeforeAsync to 10000 so commands execute synchronously."
+          , "   Never idle waiting for notifications."
+          , "6. Verification Pre-requisite: Before finishing, verify that your implementation builds"
+          , "   and passes tests via `cabal v2-build -j20 --semaphore` and verification scripts."
+          , "7. Institutional Learning: If you discover an invariant or non-obvious bug fix, record it with `ok memory remember \"<lesson>\"` so future workers inherit the knowledge."
+          , "8. Conclude cleanly: Once code is in place and verified, output your summary and exit."
+          ]
+        DirectDiffPrompt ->
+          let gateList = if null (packetVerificationCmds packet)
+                then ["cabal v2-build / cabal v2-test"]
+                else packetVerificationCmds packet
+          in [ "4. Verification Contract: The runner executes the following verification gates after applying your diff:"
+             , "   " <> T.intercalate " ; " gateList
+             , "5. Direct-Diff Synthesis Only: Work exclusively from the verbatim repository files provided below and emit complete ```diff blocks as instructed in the system prompt."
+             ]
+  in T.unlines (baseLines ++ modeLines)
+
+-- | Construct repair prompt using default 'ToolAgentPrompt' mode.
+buildRepairPrompt :: TaskPacket -> Text -> Int -> Int -> Text
+buildRepairPrompt = buildRepairPromptWithMode ToolAgentPrompt
+
+-- | Construct structured prompt markdown for repairing a failed verification attempt.
+buildRepairPromptWithMode :: PromptMode -> TaskPacket -> Text -> Int -> Int -> Text
+buildRepairPromptWithMode mode packet errorOutput attempt maxAtt =
+  let isApplyFail = "failed to apply" `T.isInfixOf` errorOutput
+      ctxLine = if isApplyFail
+        then "The previous attempt's diff failed to apply. The runner rolled the worktree back to its pre-attempt state — your next response must contain the COMPLETE corrected diff, not just the failing file."
+        else "The previous implementation attempt left verification or compilation errors. Work from the verbatim files provided below to emit a complete corrected diff."
+      directives = case (mode, isApplyFail) of
+        (_, True) ->
+          [ "1. Diagnose why the diff could not be applied (path prefixes, headers, or hunk context) and repair the DIFF ITSELF. Keep the same implementation changes; only fix how they are expressed as a diff."
+          , "2. Headers: EXISTING files MUST use exactly `--- a/<repo-relative path>` and `+++ b/<repo-relative path>`; NEW files MUST use `--- /dev/null` and `+++ b/<repo-relative path>`. NEVER emit an existing file as a new file, and NEVER drop a leading directory component (e.g. `packages/`) from a path."
+          , "3. One fenced ```diff block per changed file; include EVERY changed file (source, .cabal files, tests, re-exports) — the blocks are concatenated and applied."
+          , "4. Context lines must match the existing file content exactly; keep hunks small and self-contained."
+          , "5. Conclude cleanly: once the corrected diff is emitted, output your summary and exit."
+          ]
+        (DirectDiffPrompt, False) ->
+          [ "1. Diagnose and fix the specific compilation, type mismatch, import, or test failure errors shown above."
+          , "2. Strict Quality Gates: keep GHC2024 -Wall -Werror clean, zero HLint hints, unique Tagref anchors, and CLOC comments >= 25%."
+          , "3. Emit the complete updated changes strictly as fenced ```diff blocks matching the verbatim files provided below."
+          ]
+        (ToolAgentPrompt, False) ->
+          [ "1. Diagnose and fix the specific compilation, type mismatch, import, or test failure errors shown above."
+          , "2. DO NOT delete or recreate files from scratch unless necessary — apply targeted edits to the existing codebase."
+          , "3. Strict Quality Gates:"
+          , "   - Fix HLint suggestions (eta-reduction, redundant lambdas, unused language extensions)."
+          , "   - Tagref: Ensure anchor [tag:name] is unique; citations in source must use [ref:name]."
+          , "   - Comment Density: Maintain CLOC comments >= 25%."
+          , "4. Zero-Token Progressive Code Navigation:"
+          , "   - Use tags to check definitions: `grep -w \"^<Symbol>\" tags`"
+          , "   - Test compilation directly via `cabal v2-build`."
+          , "5. Verification Pre-requisite: Before finishing, verify that your implementation builds"
+          , "   and passes tests via `cabal v2-build` and `cabal v2-test`."
+          , "6. Conclude cleanly: Once code is in place and verified, output your summary and exit."
+          ]
+  in T.unlines
+    ([ "# Autonomous Task Repair: " <> packetTitle packet <> " (Attempt " <> T.pack (show attempt) <> "/" <> T.pack (show maxAtt) <> ")"
+     , ""
+     , "## Packet Identifier"
+     , packetId packet
+     , ""
+     , "## Context"
+     , ctxLine
+     , ""
+     , "## Error Output From Previous Attempt"
+     , "```"
+     , errorOutput
+     , "```"
+     , ""
+     , "## Repair Directives"
+     ] ++ directives)
