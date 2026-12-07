@@ -34,6 +34,7 @@ import qualified Yamaarashi.Flow.PacketCodec as PacketCodec
 import qualified Yamaarashi.Flow.PatchBlocks as PatchBlocks
 import qualified Yamaarashi.Flow.Process as Proc
 import qualified Yamaarashi.Flow.Router as Router
+import ContextSpec (contextTests)
 
 withSystemTempDirectory :: FilePath -> (FilePath -> IO a) -> IO a
 withSystemTempDirectory prefix action = do
@@ -55,6 +56,7 @@ extraSpecs =
       [ testProperty "level2_no_diff classifies UTAI_NO_DIFF/STUB with 300s cooldown and RoleSystem opens with block rule" prop_nodiff_classification_and_system_rule
       , testProperty "level2_timeout on kilo/X cools down BOTH kilo/X and openrouter/X via canonical_model_pool" prop_canonical_timeout_lease_cross_gateway
       ]
+  , testGroup "TP-YAMA-CTX-001 Add Yamaarashi.Flow.Context (cabal hs-source-dirs discovery, slice seeds, sibling API crib) and ContextSpec" [contextTests]
   ]
 
 mkProtoTestPacket :: PacketCodec.TaskPacket
