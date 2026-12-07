@@ -368,7 +368,7 @@ classifyThrottleError gw modelId domain mStatus errTxt =
                else if is5xx
                  then Just (Level2ModelPool gw modelId, 60, False, "level2_upstream_5xx:" <> modelId)
                  else if isTimeout
-                   then Just (Level2ModelPool gw modelId, 45, False, "level2_timeout:" <> modelId)
+                   then Just (Level2ModelPool gw modelId, 600, False, "level2_timeout:" <> modelId)
                    else Nothing
 
 upsertLeaseDb :: SQLite.Database -> Text -> Text -> Int64 -> Int64 -> Int -> Text -> IO ()
