@@ -45,8 +45,7 @@ getPlansDir = do
       _ -> do
         cwd <- getCurrentDirectory
         hasTier2 <- doesDirectoryExist (cwd </> "tier2-yamaarashi")
-        hasPlanMd <- doesFileExist (cwd </> "PLAN.md")
-        if hasTier2 || hasPlanMd
+        if hasTier2
           then pure cwd
           else do
             home <- getHomeDirectory

@@ -91,11 +91,13 @@ newtype KanbanBoard = KanbanBoard
   { kbCards :: Map.Map Text KanbanCard
   } deriving stock (Eq, Show)
 
--- | Execute an action with an opened SQLite database connection.
+-- | Execute an action with an opened SQLite database connection configured
+-- with a 10s busy timeout so concurrent watchdogs never fail with SQLITE_BUSY.
 withTaskDatabase :: FilePath -> (SQLite.Database -> IO a) -> IO a
-withTaskDatabase dbPath = bracket (SQLite.open (T.pack dbPath)) SQLite.close
-  where
-    _ = dbPath
+withTaskDatabase dbPath action =
+  bracket (SQLite.open (T.pack dbPath)) SQLite.close $ \db -> do
+    SQLite.exec db "PRAGMA busy_timeout=10000;"
+    action db
 
 -- | Initialize the task_events and executor_telemetry schemas in SQLite.
 initTaskLedger :: FilePath -> IO ()

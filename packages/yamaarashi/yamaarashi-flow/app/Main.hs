@@ -1058,10 +1058,10 @@ runTaskPacketWithOpts opts path = do
               else if any ("polytropos" `T.isInfixOf`) (packetPackages rawPacket) || "polytropos" `T.isInfixOf` packetRawYaml rawPacket
                 then polytroposDir
                 else sarutahikoDir
-      fallbackRepo = case explicitRepo of
-        Just r | not (null r) -> r
-        _                     -> inferredRepo
-      repoRoot = case eRoot of
+  fallbackRepo <- case explicitRepo of
+    Just r | not (null r) -> if "/" `isPrefixOf` r then pure r else resolveRepoDir r
+    _                     -> pure inferredRepo
+  let repoRoot = case eRoot of
         Right (rootOut, _) ->
           let r = T.unpack (T.strip (TE.decodeUtf8 (BSC.toStrict rootOut)))
           in if null r || r == defaultPlansDir then fallbackRepo else r
