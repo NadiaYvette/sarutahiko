@@ -63,7 +63,8 @@ import Utai
   , ProviderProfile (..)
   , RateLimitMeta (..)
   , Usage (..)
-  , callOpenAIWithMetaAndTimeout
+  , WireDiag (..)
+  , callOpenAIWithDiagAndTimeout
   , defaultModelOptions
   , lookupUtaiEnv
   , omnirouteProfile
@@ -1271,7 +1272,7 @@ runTaskPacketWithOpts opts path = do
                   wallMs = fromMaybe attemptWallMs (smCallWallMs meta)
                   row = ExecutorTelemetryRow
                     { etPacketId          = packetId packet
-                    , etArcId             = deriveArcId (packetId packet)
+                    , etArcId             = fromMaybe (deriveArcId (packetId packet)) (packetArcId packet)
                     , etRepoDir           = T.pack repoRoot
                     , etAttempt           = attempt
                     , etRequestedExecutor = packetRequestedExecutor packet
@@ -1919,11 +1920,105 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
             outcome <- takeMVar resVar `finally` (killThread watchTid >> killThread callTid)
             pure outcome
 
-      dispatchLoop _ _ [] lastErr = pure (Left (fromMaybe "No eligible utai candidates available" lastErr, "none", 0))
+      logDir = takeDirectory dbPath </> "logs"
+      attemptSuffix = if attempt > 1 then "-attempt" ++ show attempt else ""
+      workerLogFile = logDir </> (T.unpack tId ++ "-utai" ++ attemptSuffix ++ ".log")
+      baseMeta modelLabel mCallMs = StepMeta "utai" (Just modelLabel) LiveTier2Agent Nothing Nothing Nothing mCallMs []
+      formatWireHeader diag = T.unlines
+        [ "--- UTAI WIRE DIAGNOSTIC ---"
+        , "finish_reason: " <> fromMaybe "(null)" (wdFinishReason diag)
+        , "reasoning_len: " <> T.pack (show (wdReasoningLen diag))
+        , "reasoning_excerpt: " <> fromMaybe "(none)" (wdReasoningExcerpt diag)
+        , "tool_calls: " <> (if null (wdToolCalls diag) then "(none)" else T.intercalate ", " (wdToolCalls diag))
+        , "--- RAW RESPONSE ---"
+        ]
+      writeWorkerDiagLog diag contentTxt = do
+        createDirectoryIfMissing True logDir
+        TIO.writeFile workerLogFile (formatWireHeader diag <> contentTxt)
+      traceToolCalls diag = map (\tc -> Router.TurnToolCall tc True Nothing) (wdToolCalls diag)
+      traceFinishReason diag = fromMaybe "completed" (wdFinishReason diag)
+      applyModelResponse modelLabel resp diag callWallMs = do
+        let usage = respUsage resp
+            respMeta = (baseMeta modelLabel (Just callWallMs))
+              { smTokensIn  = Just (fromIntegral (usageInputTokens usage))
+              , smTokensOut = Just (fromIntegral (usageOutputTokens usage))
+              }
+        writeWorkerDiagLog diag (respContent resp)
+        if PatchBlocks.hasPatchBlocks (respContent resp)
+          then case PatchBlocks.parsePatchBlocks (respContent resp) of
+            Left parseErr -> do
+              logEvent dbPath tId "UTAI_APPLY_FAILED" parseErr
+              putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack parseErr ++ " ==="
+              pure (Left (False, parseErr, respMeta))
+            Right blocks -> do
+              let touched = map T.pack [ rp | b <- blocks, let rp = case b of PatchBlocks.CreateBlock p _ -> p; PatchBlocks.EditBlock p _ -> p ]
+                  metaWithFiles = respMeta { smTouchedFiles = touched }
+              applyRes <- PatchBlocks.applyPatchBlocks wtDir blocks
+              case applyRes of
+                Left err -> do
+                  let isStub = "ANTI_STUB_REJECT" `T.isPrefixOf` err
+                      evKind = if isStub then "UTAI_STUB_REJECTED" else "UTAI_APPLY_FAILED"
+                  logEvent dbPath tId evKind err
+                  putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack err ++ " ==="
+                  pure (Left (isStub, err, metaWithFiles))
+                Right rep -> do
+                  logEvent dbPath tId "UTAI_SUCCEEDED"
+                    ( "Utai returned " <> T.pack (show (T.length (respContent resp)))
+                    <> " chars; applied " <> T.pack (show (length blocks))
+                    <> " CREATE/EDIT block(s), " <> T.pack (show (PatchBlocks.barLinesChanged rep)) <> " lines"
+                    )
+                  putStrLn $ "=== [yamaarashi-exec] Utai applied " ++ show (length blocks) ++ " CREATE/EDIT block(s) (" ++ show (PatchBlocks.barLinesChanged rep) ++ " lines) ==="
+                  pure (Right metaWithFiles)
+          else do
+            let diffBlocks = extractDiffBlocks (respContent resp)
+            case diffBlocks of
+              [] -> do
+                let errMsg = "Utai response contained no <<<CREATE>>>/<<<EDIT>>> or ```diff blocks to apply (see " <> T.pack workerLogFile <> ")"
+                logEvent dbPath tId "UTAI_NO_DIFF" errMsg
+                putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
+                pure (Left (True, errMsg, respMeta))
+              _ -> do
+                let sections = concatMap (Proc.splitSections . sanityDiff) diffBlocks
+                if any PatchBlocks.hasEmptyUnifiedDiffHunk sections
+                  then do
+                    let errMsg = "ANTI_STUB_REJECT: empty unified diff hunk @@ -0,0 +0,0 @@ rejected before cabal build"
+                    logEvent dbPath tId "UTAI_STUB_REJECTED" errMsg
+                    putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
+                    pure (Left (True, errMsg, respMeta))
+                  else do
+                    normalized <- mapM (Proc.normalizeSectionPaths abortVar wtDir) sections
+                    let touched = map Proc.sectionTarget normalized
+                        metaWithFiles = respMeta { smTouchedFiles = touched }
+                        sectionFiles = [ wtDir </> (".utai-" ++ show attempt ++ "-" ++ show i ++ ".patch") | i <- [1 .. length normalized] ]
+                        cleanupPatchFiles = forM_ sectionFiles $ \sf -> void (try @SomeException (removeFile sf))
+                    results <- (`finally` cleanupPatchFiles) $ do
+                      rs <- mapM (\(f, s) -> Proc.applyDiffSection abortVar wtDir f s) (zip sectionFiles normalized)
+                      let applied     = [ (f, p) | Right (f, p) <- rs ]
+                          hasFailures = any (\r -> case r of Left _ -> True; Right _ -> False) rs
+                      if not hasFailures
+                        then pure ()
+                        else do
+                          cleanAbort <- Proc.noAbortVar
+                          mapM_ (\(f, p) -> Proc.rollbackDiffSection cleanAbort wtDir f p) (reverse applied)
+                      pure rs
+                    let failures = [ (n, e) | Left (n, e) <- results ]
+                    case failures of
+                      [] -> do
+                        logEvent dbPath tId "UTAI_SUCCEEDED" ("Utai returned " <> T.pack (show (T.length (respContent resp))) <> " chars; applied " <> T.pack (show (length normalized)) <> " diff section(s)")
+                        putStrLn $ "=== [yamaarashi-exec] Utai native invocation applied " ++ show (length normalized) ++ " diff section(s) ==="
+                        pure (Right metaWithFiles)
+                      _ -> do
+                        let errMsg = "Utai diff failed to apply (" <> T.pack (show (length failures)) <> "/" <> T.pack (show (length normalized)) <> " sections failed):\n" <> T.intercalate "\n" [ "- " <> n <> ": " <> e | (n, e) <- failures ] <> "\nWorktree rolled back to pre-attempt state; re-emit the complete corrected change."
+                        logEvent dbPath tId "UTAI_APPLY_FAILED" errMsg
+                        putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
+                        pure (Left (False, errMsg, metaWithFiles))
+
+      dispatchLoop _ _ [] lastErr =
+        pure (Left (fromMaybe "No eligible utai candidates available" lastErr, baseMeta "none" Nothing))
       dispatchLoop turnIdx timeoutFamilies (cand : rest) _ = do
         mPreAbort <- readTVarIO abortVar
         case mPreAbort of
-          Just reason -> pure (Left ("Aborted: " <> reason, "aborted", 0))
+          Just reason -> pure (Left ("Aborted: " <> reason, baseMeta "aborted" Nothing))
           Nothing -> do
             let gw = Router.ccGateway cand
                 mid = Router.ccModelId cand
@@ -1943,39 +2038,80 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                   , reqOptions  = defaultModelOptions { optMaxTokens = Just 32768 }
                   }
             tCallStart <- getMonotonicTimeNSec
-            raced <- raceCallWithAbort (callOpenAIWithMetaAndTimeout stepSec 15 profile req)
+            raced <- raceCallWithAbort (callOpenAIWithDiagAndTimeout stepSec 15 profile req)
             tCallEnd <- getMonotonicTimeNSec
             let callWallMs = max 1 (fromIntegral ((tCallEnd - tCallStart) `div` 1000000))
+                modelLabel = gw <> "/" <> mid
             logEvent dbPath tId "UTAI_TIMING_SAAS"
               ("t_saas_ms=" <> T.pack (show callWallMs) <> " gw=" <> gw <> " model=" <> mid <> " attempt=" <> T.pack (show attempt))
             case raced of
-              Left abortReason -> pure (Left ("Aborted: " <> abortReason, "aborted", callWallMs))
+              Left abortReason -> pure (Left ("Aborted: " <> abortReason, baseMeta "aborted" (Just callWallMs)))
               Right (mRes, meta) -> do
                 when (meta /= mempty) $ do
                   Store.initDaemonStore dbPath
                   void $ Lease.recordRateLimitMeta dbPath gw (rlRetryAfterSec meta) (rlRemainingReq meta)
-                let recordRateLimitedRow reason = do
+                let recordRateLimitedRow reason mTin mTout = do
                       let row = ExecutorTelemetryRow
                             { etPacketId          = tId
-                            , etArcId             = fromMaybe "ARC-DEFAULT" (packetArcId packet)
-                            , etRepoDir           = T.pack wtDir
+                            , etArcId             = fromMaybe (deriveArcId tId) (packetArcId packet)
+                            , etRepoDir           = T.pack (rtRepoRoot rt)
                             , etAttempt           = attempt
                             , etRequestedExecutor = packetRequestedExecutor packet
                             , etActualExecutor    = "utai"
-                            , etProviderModel     = Just (gw <> "/" <> mid)
+                            , etProviderModel     = Just modelLabel
                             , etExecutionOrigin   = LiveTier2Agent
                             , etOutcome           = OutcomeRateLimited
                             , etFallbackReason    = Just reason
                             , etDiffLinesAuthored = 0
                             , etRepairCycles      = attempt - 1
                             , etWallMs            = callWallMs
-                            , etTokensIn          = Nothing
-                            , etTokensOut         = Nothing
+                            , etTokensIn          = mTin
+                            , etTokensOut         = mTout
                             }
                       recordExecutorTelemetry dbPath row
                 case mRes of
-                  Right resp | not (T.null (T.strip (respContent resp))) -> do
+                  Right (resp, diag) | not (T.null (T.strip (respContent resp))) -> do
                     let usage = respUsage resp
+                    applyRes <- applyModelResponse modelLabel resp diag callWallMs
+                    case applyRes of
+                      Right metaWithFiles -> do
+                        Router.appendTurnTrace tracePath Router.TurnTraceEntry
+                          { Router.tteTurnIdx          = turnIdx
+                          , Router.tteGateway          = gw
+                          , Router.tteModelId          = mid
+                          , Router.tteTurnMs           = callWallMs
+                          , Router.ttePromptTokens     = usageInputTokens usage
+                          , Router.tteCompletionTokens = usageOutputTokens usage
+                          , Router.tteFinishReason     = traceFinishReason diag
+                          , Router.tteToolCalls        = traceToolCalls diag
+                          , Router.tteFilesMutated     = smTouchedFiles metaWithFiles
+                          }
+                        pure (Right metaWithFiles)
+                      Left (shouldRotate, errMsg, metaFail) -> do
+                        Router.appendTurnTrace tracePath Router.TurnTraceEntry
+                          { Router.tteTurnIdx          = turnIdx
+                          , Router.tteGateway          = gw
+                          , Router.tteModelId          = mid
+                          , Router.tteTurnMs           = callWallMs
+                          , Router.ttePromptTokens     = usageInputTokens usage
+                          , Router.tteCompletionTokens = usageOutputTokens usage
+                          , Router.tteFinishReason     = traceFinishReason diag
+                          , Router.tteToolCalls        = traceToolCalls diag
+                          , Router.tteFilesMutated     = []
+                          }
+                        if shouldRotate
+                          then do
+                            let reason = "level2_no_diff:" <> mid
+                            Router.recordThrottleEvent dbPath (Router.Level2ModelPool gw mid) 300 False reason
+                            logEvent dbPath tId "UTAI_RATE_LIMITED" (reason <> " on " <> modelLabel <> "; rotating immediately inside attempt")
+                            putStrLn $ "=== [yamaarashi-exec] Intra-attempt rotation (" ++ T.unpack reason ++ ") away from " ++ T.unpack modelLabel ++ " ==="
+                            recordRateLimitedRow reason (smTokensIn metaFail) (smTokensOut metaFail)
+                            dispatchLoop (turnIdx + 1) Set.empty rest (Just errMsg)
+                          else pure (Left (errMsg, metaFail))
+                  Right (resp, diag) -> do
+                    let reason = "fail_empty_200"
+                        usage = respUsage resp
+                    writeWorkerDiagLog diag (respContent resp)
                     Router.appendTurnTrace tracePath Router.TurnTraceEntry
                       { Router.tteTurnIdx          = turnIdx
                       , Router.tteGateway          = gw
@@ -1983,28 +2119,14 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                       , Router.tteTurnMs           = callWallMs
                       , Router.ttePromptTokens     = usageInputTokens usage
                       , Router.tteCompletionTokens = usageOutputTokens usage
-                      , Router.tteFinishReason     = "completed"
-                      , Router.tteToolCalls        = []
-                      , Router.tteFilesMutated     = []
-                      }
-                    pure (Right (gw <> "/" <> mid, resp, callWallMs))
-                  Right _ -> do
-                    let reason = "fail_empty_200"
-                    Router.appendTurnTrace tracePath Router.TurnTraceEntry
-                      { Router.tteTurnIdx          = turnIdx
-                      , Router.tteGateway          = gw
-                      , Router.tteModelId          = mid
-                      , Router.tteTurnMs           = callWallMs
-                      , Router.ttePromptTokens     = 0
-                      , Router.tteCompletionTokens = 0
-                      , Router.tteFinishReason     = "rate_limited"
-                      , Router.tteToolCalls        = []
+                      , Router.tteFinishReason     = fromMaybe "empty_200" (wdFinishReason diag)
+                      , Router.tteToolCalls        = traceToolCalls diag
                       , Router.tteFilesMutated     = []
                       }
                     Router.recordThrottleEvent dbPath (Router.Level2ModelPool gw mid) 86400 True reason
-                    logEvent dbPath tId "UTAI_RATE_LIMITED" ("Empty 200 from " <> gw <> "/" <> mid <> "; rotating")
-                    recordRateLimitedRow reason
-                    dispatchLoop (turnIdx + 1) Set.empty rest (Just ("Empty 200 response from " <> gw <> "/" <> mid))
+                    logEvent dbPath tId "UTAI_RATE_LIMITED" ("Empty 200 from " <> modelLabel <> "; rotating")
+                    recordRateLimitedRow reason (Just (fromIntegral (usageInputTokens usage))) (Just (fromIntegral (usageOutputTokens usage)))
+                    dispatchLoop (turnIdx + 1) Set.empty rest (Just ("Empty 200 response from " <> modelLabel))
                   Left err -> do
                     case Router.classifyThrottleError gw mid dom (rlHttpStatus meta) err of
                       Just (scope, durSec, isQ, reason) -> do
@@ -2023,14 +2145,14 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                           , Router.tteFilesMutated     = []
                           }
                         Router.recordThrottleEvent dbPath scope durSec isQ reason
-                        logEvent dbPath tId "UTAI_RATE_LIMITED" (reason <> " on " <> gw <> "/" <> mid <> "; rotating immediately")
-                        putStrLn $ "=== [yamaarashi-exec] Fail-fast rotation (" ++ T.unpack reason ++ ") away from " ++ T.unpack gw ++ "/" ++ T.unpack mid ++ " ==="
-                        recordRateLimitedRow reason
+                        logEvent dbPath tId "UTAI_RATE_LIMITED" (reason <> " on " <> modelLabel <> "; rotating immediately")
+                        putStrLn $ "=== [yamaarashi-exec] Fail-fast rotation (" ++ T.unpack reason ++ ") away from " ++ T.unpack modelLabel ++ " ==="
+                        recordRateLimitedRow reason Nothing Nothing
                         if isTimeout && Set.size nextFamilies >= maxConsecTimeouts
                           then do
                             let capErr = "Consecutive level2_timeout cap reached (" <> T.pack (show (Set.size nextFamilies)) <> "/" <> T.pack (show maxConsecTimeouts) <> " unique model families): " <> err
                             logEvent dbPath tId "UTAI_TIMEOUT_CAP" capErr
-                            pure (Left (capErr, gw <> "/" <> mid, callWallMs))
+                            pure (Left (capErr, baseMeta modelLabel (Just callWallMs)))
                           else dispatchLoop (turnIdx + 1) nextFamilies rest (Just err)
                       Nothing -> do
                         Router.appendTurnTrace tracePath Router.TurnTraceEntry
@@ -2044,13 +2166,12 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
                           , Router.tteToolCalls        = []
                           , Router.tteFilesMutated     = []
                           }
-                        pure (Left (err, gw <> "/" <> mid, callWallMs))
+                        pure (Left (err, baseMeta modelLabel (Just callWallMs)))
 
   tBudgetStart <- getMonotonicTimeNSec
   mRes <- timeout (budgetSec * 1000000) (dispatchLoop 1 Set.empty candidates Nothing)
   tBudgetEnd <- getMonotonicTimeNSec
   let budgetWallMs = max 1 (fromIntegral ((tBudgetEnd - tBudgetStart) `div` 1000000))
-      baseMeta modelLabel mCallMs = StepMeta "utai" (Just modelLabel) LiveTier2Agent Nothing Nothing Nothing mCallMs []
   case mRes of
     Nothing -> do
       let errMsg = "Utai invocation exceeded the packet run_budget of " <> T.pack (show budgetSec) <> "s"
@@ -2067,89 +2188,11 @@ runUtaiStep rt wtDir packet dbPath mRepairPrompt attempt = do
         }
       logEvent dbPath tId "UTAI_TIMEOUT" errMsg
       pure (Left (errMsg, baseMeta "timeout" (Just budgetWallMs)))
-    Just (Left (err, modelLabel, callWallMs)) -> do
+    Just (Left (err, metaOut)) -> do
       let errMsg = "Utai invocation failed: " <> err
       logEvent dbPath tId "UTAI_FAILED" errMsg
-      pure (Left (errMsg, baseMeta modelLabel (Just callWallMs)))
-    Just (Right (modelLabel, resp, callWallMs)) -> do
-      let usage = respUsage resp
-          respMeta = (baseMeta modelLabel (Just callWallMs))
-            { smTokensIn  = Just (fromIntegral (usageInputTokens usage))
-            , smTokensOut = Just (fromIntegral (usageOutputTokens usage))
-            }
-          logDir = takeDirectory dbPath </> "logs"
-          attemptSuffix = if attempt > 1 then "-attempt" ++ show attempt else ""
-          workerLogFile = logDir </> (T.unpack tId ++ "-utai" ++ attemptSuffix ++ ".log")
-      createDirectoryIfMissing True logDir
-      TIO.writeFile workerLogFile (respContent resp)
-      if PatchBlocks.hasPatchBlocks (respContent resp)
-        then case PatchBlocks.parsePatchBlocks (respContent resp) of
-          Left parseErr -> do
-            logEvent dbPath tId "UTAI_APPLY_FAILED" parseErr
-            putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack parseErr ++ " ==="
-            pure (Left (parseErr, respMeta))
-          Right blocks -> do
-            let touched = map T.pack [ rp | b <- blocks, let rp = case b of PatchBlocks.CreateBlock p _ -> p; PatchBlocks.EditBlock p _ -> p ]
-                metaWithFiles = respMeta { smTouchedFiles = touched }
-            applyRes <- PatchBlocks.applyPatchBlocks wtDir blocks
-            case applyRes of
-              Left err -> do
-                let evKind = if "ANTI_STUB_REJECT" `T.isPrefixOf` err then "UTAI_STUB_REJECTED" else "UTAI_APPLY_FAILED"
-                logEvent dbPath tId evKind err
-                putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack err ++ " ==="
-                pure (Left (err, metaWithFiles))
-              Right rep -> do
-                logEvent dbPath tId "UTAI_SUCCEEDED"
-                  ( "Utai returned " <> T.pack (show (T.length (respContent resp)))
-                  <> " chars; applied " <> T.pack (show (length blocks))
-                  <> " CREATE/EDIT block(s), " <> T.pack (show (PatchBlocks.barLinesChanged rep)) <> " lines"
-                  )
-                putStrLn $ "=== [yamaarashi-exec] Utai applied " ++ show (length blocks) ++ " CREATE/EDIT block(s) (" ++ show (PatchBlocks.barLinesChanged rep) ++ " lines) ==="
-                pure (Right metaWithFiles)
-        else do
-          let diffBlocks = extractDiffBlocks (respContent resp)
-          case diffBlocks of
-            [] -> do
-              let errMsg = "Utai response contained no <<<CREATE>>>/<<<EDIT>>> or ```diff blocks to apply (see " <> T.pack workerLogFile <> ")"
-              logEvent dbPath tId "UTAI_NO_DIFF" errMsg
-              putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
-              pure (Left (errMsg, respMeta))
-            _ -> do
-              let sections = concatMap (Proc.splitSections . sanityDiff) diffBlocks
-              if any PatchBlocks.hasEmptyUnifiedDiffHunk sections
-                then do
-                  let errMsg = "ANTI_STUB_REJECT: empty unified diff hunk @@ -0,0 +0,0 @@ rejected before cabal build"
-                  logEvent dbPath tId "UTAI_STUB_REJECTED" errMsg
-                  putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
-                  pure (Left (errMsg, respMeta))
-                else do
-                  normalized <- mapM (Proc.normalizeSectionPaths abortVar wtDir) sections
-                  let touched = map Proc.sectionTarget normalized
-                      metaWithFiles = respMeta { smTouchedFiles = touched }
-                      sectionFiles = [ wtDir </> (".utai-" ++ show attempt ++ "-" ++ show i ++ ".patch") | i <- [1 .. length normalized] ]
-                      cleanupPatchFiles = forM_ sectionFiles $ \sf -> void (try @SomeException (removeFile sf))
-                  results <- (`finally` cleanupPatchFiles) $ do
-                    rs <- mapM (\(f, s) -> Proc.applyDiffSection abortVar wtDir f s) (zip sectionFiles normalized)
-                    let applied     = [ (f, p) | Right (f, p) <- rs ]
-                        hasFailures = any (\r -> case r of Left _ -> True; Right _ -> False) rs
-                    if not hasFailures
-                      then pure ()
-                      else do
-                        cleanAbort <- Proc.noAbortVar
-                        -- Roll back in reverse application order while patch files still exist.
-                        mapM_ (\(f, p) -> Proc.rollbackDiffSection cleanAbort wtDir f p) (reverse applied)
-                    pure rs
-                  let failures = [ (n, e) | Left (n, e) <- results ]
-                  case failures of
-                    [] -> do
-                      logEvent dbPath tId "UTAI_SUCCEEDED" ("Utai returned " <> T.pack (show (T.length (respContent resp))) <> " chars; applied " <> T.pack (show (length normalized)) <> " diff section(s)")
-                      putStrLn $ "=== [yamaarashi-exec] Utai native invocation applied " ++ show (length normalized) ++ " diff section(s) ==="
-                      pure (Right metaWithFiles)
-                    _ -> do
-                      let errMsg = "Utai diff failed to apply (" <> T.pack (show (length failures)) <> "/" <> T.pack (show (length normalized)) <> " sections failed):\n" <> T.intercalate "\n" [ "- " <> n <> ": " <> e | (n, e) <- failures ] <> "\nWorktree rolled back to pre-attempt state; re-emit the complete corrected change."
-                      logEvent dbPath tId "UTAI_APPLY_FAILED" errMsg
-                      putStrLn $ "=== [yamaarashi-exec] " ++ T.unpack errMsg ++ " ==="
-                      pure (Left (errMsg, metaWithFiles))
+      pure (Left (errMsg, metaOut))
+    Just (Right metaOk) -> pure (Right metaOk)
 
 -- | Execute task script in the isolated worktree with quota firewall env.
 runScriptStep :: TVar (Maybe Text) -> Int -> Bool -> FilePath -> FilePath -> IO (Either Text Text)

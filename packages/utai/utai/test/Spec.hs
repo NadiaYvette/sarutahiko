@@ -37,6 +37,7 @@ tests = testGroup "utai"
       [ testProperty "Wire: Request serialization produces valid JSON format" prop_wire_request_serialization
       , testProperty "Wire: Response decoding extracts content and usage" prop_wire_response_decoding
       , testProperty "Wire: Kilo.ai decoding extracts reasoning and cache tokens" prop_wire_kilo_response_decoding
+      , testProperty "Wire: WireDiag captures finish_reason, reasoning, and tool_calls while tool_choice='none' is set when reqTools=[]" prop_wire_diag_and_tool_choice
       ]
   , testGroup "Carrier Parity"
       [ testProperty "Dual Carrier Parity: Tagless MockModelT matches Effectful runModelAPIMock" prop_carrier_parity
@@ -230,3 +231,29 @@ prop_xdg_env_parsing = property $ do
   Map.lookup "OPENROUTER_API_KEY" parsed === Just "or-key-123"
   Map.lookup "KILO_API_KEY" parsed === Just "kilo-456"
   Map.lookup "OMNIROUTE_BASE_URL" parsed === Just "http://localhost:20128/v1"
+
+prop_wire_diag_and_tool_choice :: Property
+prop_wire_diag_and_tool_choice = property $ do
+  let req = CompletionReq
+        { reqModel = "openrouter/nvidia/nemotron-3.5-lightning:free"
+        , reqMessages = [Message RoleUser "Emit blocks"]
+        , reqTools = []
+        , reqOptions = defaultModelOptions
+        }
+      reqJson = encodeChatCompletionReq req
+  assert (BS.isInfixOf "\"tool_choice\":\"none\"" reqJson)
+  assert (not (BS.isInfixOf "\"tools\":" reqJson))
+  let respJson =
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Let me inspect\",\
+        \\"reasoning\":\"First I should think carefully...\",\
+        \\"tool_calls\":[{\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"view_file\",\"arguments\":\"{}\"}}]},\
+        \\"finish_reason\":\"tool_calls\"}],\
+        \\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":200}}"
+  case decodeChatCompletionWithDiag respJson of
+    Left err -> annotate (T.unpack err) >> failure
+    Right (resp, diag) -> do
+      respStopReason resp === StopToolUse
+      wdFinishReason diag === Just "tool_calls"
+      wdReasoningLen diag === T.length "First I should think carefully..."
+      wdReasoningExcerpt diag === Just "First I should think carefully..."
+      wdToolCalls diag === ["view_file"]

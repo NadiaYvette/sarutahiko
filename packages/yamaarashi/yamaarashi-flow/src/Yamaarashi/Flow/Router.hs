@@ -126,11 +126,13 @@ isAirgapPacket skills pId desc =
 data ThrottleScope
   = Level1GatewayAccount !Text
   | Level2ModelPool !Text !Text
+  | Level2CanonicalModel !Text
   deriving stock (Eq, Show)
 
 scopePair :: ThrottleScope -> (Text, Text)
 scopePair (Level1GatewayAccount dom) = ("gateway_account", dom)
 scopePair (Level2ModelPool gw mid)   = ("model_pool", gw <> ":" <> mid)
+scopePair (Level2CanonicalModel mid) = ("canonical_model_pool", "canonical:" <> canonicalModelId mid)
 
 data CatalogCandidate = CatalogCandidate
   { ccGateway         :: !Text
@@ -352,6 +354,7 @@ classifyThrottleError :: Text -> Text -> Text -> Maybe Int -> Text -> Maybe (Thr
 classifyThrottleError gw modelId domain mStatus errTxt =
   let lower = T.toLower errTxt
       isEmpty200 = "empty" `T.isInfixOf` lower && ("200" `T.isInfixOf` lower || "content" `T.isInfixOf` lower || "no ```diff" `T.isInfixOf` lower)
+      isNoDiff   = "utai_no_diff" `T.isInfixOf` lower || "utai_stub_rejected" `T.isInfixOf` lower || "anti_stub_reject" `T.isInfixOf` lower || "no <<<create>>>" `T.isInfixOf` lower
       isCreds    = mStatus == Just 402 || "402" `T.isInfixOf` lower || "credits" `T.isInfixOf` lower
       isUnavail  = mStatus `elem` [Just 400, Just 401, Just 403, Just 404]
       is429      = mStatus == Just 429 || "429" `T.isInfixOf` lower || "rate limit" `T.isInfixOf` lower || "too many requests" `T.isInfixOf` lower
@@ -365,7 +368,9 @@ classifyThrottleError gw modelId domain mStatus errTxt =
          then Just (Level2ModelPool gw modelId, 86400, True, "http_unavailable_" <> maybe "4xx" (T.pack . show) mStatus)
          else if isEmpty200
            then Just (Level2ModelPool gw modelId, 86400, True, "fail_empty_200")
-           else if is429 && (isOpenRouterAcct || isKiloAcct)
+           else if isNoDiff
+             then Just (Level2ModelPool gw modelId, 300, False, "level2_no_diff:" <> modelId)
+             else if is429 && (isOpenRouterAcct || isKiloAcct)
              then
                let dur = if "per-day" `T.isInfixOf` lower then 3600 else 60
                in Just (Level1GatewayAccount domain, dur, False, "level1_gateway_429:" <> domain)
@@ -402,6 +407,9 @@ upsertLeaseDb db scopeKind scopeKey cooldownUntil quarantinedUntil failures reas
   SQLite.finalize stmt
 
 -- | Record a Level-1 or Level-2 throttle cooldown or quarantine into @throttle_leases@.
+-- When recording a @level2_timeout@ on 'Level2ModelPool', also records a
+-- @canonical_model_pool@ lease so all gateway aliases of the same canonical model
+-- are cooled down across subsequent retries.
 recordThrottleEvent :: FilePath -> ThrottleScope -> Int64 -> Bool -> Text -> IO ()
 recordThrottleEvent dbPath scope durationSec isQuarantine reason = do
   initRouterTables dbPath
@@ -410,7 +418,14 @@ recordThrottleEvent dbPath scope durationSec isQuarantine reason = do
       untilEpoch = nowS + max 1 durationSec
       cd = if isQuarantine then 0 else untilEpoch
       qr = if isQuarantine then untilEpoch else 0
-  withDb dbPath $ \db -> upsertLeaseDb db sk key cd qr 1 reason
+  withDb dbPath $ \db -> do
+    upsertLeaseDb db sk key cd qr 1 reason
+    case scope of
+      Level2ModelPool _gw mid
+        | "level2_timeout" `T.isPrefixOf` reason ->
+            let (csk, ckey) = scopePair (Level2CanonicalModel mid)
+            in upsertLeaseDb db csk ckey cd qr 1 reason
+      _ -> pure ()
 
 -- | Record dispatch timestamp for client-side pacing (e.g. 3.5s on @openrouter:free@).
 recordRequestDispatch :: FilePath -> Text -> Int64 -> IO ()
@@ -649,6 +664,7 @@ selectCandidates dbPath niche allowMetered isAirgap = do
         && not (ccLastProbeStatus c `elem` ["QUARANTINE_UNAVAILABLE", "FAIL_EMPTY_200", "QUARANTINE_CREDITS", "FAIL_TRANSPORT"])
         && not (isLeased "gateway_account" (ccThrottleDomain c))
         && not (isLeased "model_pool" (ccGateway c <> ":" <> ccModelId c))
+        && not (isLeased "canonical_model_pool" ("canonical:" <> canonicalModelId (ccModelId c)))
       pool = filter eligible rawCands
       totalPulls = sum [ mtsAttempts st | st <- Map.elems tMap ]
       scored =

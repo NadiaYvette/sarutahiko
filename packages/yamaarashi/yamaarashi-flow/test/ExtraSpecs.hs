@@ -14,6 +14,7 @@ module ExtraSpecs
 import Control.Exception (finally)
 import Control.Monad (when)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BSL
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
@@ -22,8 +23,10 @@ import System.Directory
   , doesFileExist
   , getTemporaryDirectory
   , removeDirectoryRecursive
+  , removeFile
   )
 import System.FilePath ((</>))
+import System.IO (hClose, openTempFile)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.Hedgehog (testProperty)
 import Hedgehog (Property, assert, evalIO, property, withTests, (===))
@@ -47,6 +50,10 @@ extraSpecs =
       , testProperty "PatchBlocks applies CREATE/EDIT, rejects ambiguous/stubbing/empty-hunk, and rolls back atomically" prop_patch_blocks_and_rollback
       , testProperty "Router canonical model_id timeout dedup, 300s 429 cooldown, and dynamic T_step bounds" prop_router_dedup_cooldown_and_tstep
       , testProperty "3-level package discovery locates packages/yamaarashi/yamaarashi-flow" prop_three_level_package_discovery
+      ]
+  , testGroup "TP-YAMA-PROTO-002 Canonical Leases & No-Diff Classification"
+      [ testProperty "level2_no_diff classifies UTAI_NO_DIFF/STUB with 300s cooldown and RoleSystem opens with block rule" prop_nodiff_classification_and_system_rule
+      , testProperty "level2_timeout on kilo/X cools down BOTH kilo/X and openrouter/X via canonical_model_pool" prop_canonical_timeout_lease_cross_gateway
       ]
   ]
 
@@ -215,3 +222,36 @@ prop_three_level_package_discovery = withTests 1 $ property $ evalIO $ do
     TIO.writeFile (pkgDir </> "yamaarashi-flow.cabal") "name: yamaarashi-flow\n"
     found <- Proc.discoverPackageDirs tmpDir ["yamaarashi-flow"]
     when (found /= [pkgDir]) $ error ("Expected [" ++ pkgDir ++ "], got " ++ show found)
+
+prop_nodiff_classification_and_system_rule :: Property
+prop_nodiff_classification_and_system_rule = withTests 1 $ property $ do
+  case Router.classifyThrottleError "openrouter" "m1" "openrouter:free" (Just 200) "UTAI_NO_DIFF: zero blocks" of
+    Just (Router.Level2ModelPool "openrouter" "m1", dur, False, reason) -> do
+      dur === 300
+      assert ("level2_no_diff:" `T.isPrefixOf` reason)
+    other -> error ("Expected level2_no_diff classification, got: " ++ show other)
+  assert ("Begin your response immediately with" `T.isInfixOf` Proc.utaiDiffInstructions)
+
+prop_canonical_timeout_lease_cross_gateway :: Property
+prop_canonical_timeout_lease_cross_gateway = withTests 1 $ property $ evalIO $ do
+  tmpDir <- getTemporaryDirectory
+  (dbPath, h) <- openTempFile tmpDir "yama-canon-lease.sqlite3"
+  hClose h
+  flip finally (removeFile dbPath) $ do
+    let catJson = BSL.fromStrict $ TE.encodeUtf8 $ T.unlines
+          [ "{\"schema_version\":\"0.1.0\",\"results\":["
+          , "  {\"gateway\":\"kilo\",\"model_id\":\"nvidia/nemotron-3.5-super-vl:free\",\"throttle_domain\":\"kilo:account\",\"context_length\":128000,\"is_free\":true,\"logs_for_training\":false,\"status\":\"PASS_TOOL\",\"latency_ms\":500,\"niche_priors\":{\"systems-typed\":0.7,\"tooling-plumbing\":0.7,\"docs-triage\":0.7}},"
+          , "  {\"gateway\":\"openrouter\",\"model_id\":\"nvidia/nemotron-3.5-super-vl:free\",\"throttle_domain\":\"openrouter:free\",\"context_length\":128000,\"is_free\":true,\"logs_for_training\":false,\"status\":\"PASS_TOOL\",\"latency_ms\":600,\"niche_priors\":{\"systems-typed\":0.7,\"tooling-plumbing\":0.7,\"docs-triage\":0.7}},"
+          , "  {\"gateway\":\"openrouter\",\"model_id\":\"baidu/ernie-5.5-flash-preview:free\",\"throttle_domain\":\"openrouter:free\",\"context_length\":128000,\"is_free\":true,\"logs_for_training\":false,\"status\":\"PASS_TOOL\",\"latency_ms\":700,\"niche_priors\":{\"systems-typed\":0.65,\"tooling-plumbing\":0.65,\"docs-triage\":0.65}}"
+          , "]}"
+          ]
+    _ <- Router.importCatalogBytes dbPath catJson
+    Router.recordThrottleEvent dbPath (Router.Level2ModelPool "kilo" "nvidia/nemotron-3.5-super-vl:free") 600 False "level2_timeout:nvidia/nemotron-3.5-super-vl:free"
+    cands <- Router.selectCandidates dbPath Router.NicheSystemsTyped False False
+    let gwIds = [ Router.ccGateway (Router.scCandidate s) <> "/" <> Router.ccModelId (Router.scCandidate s) | s <- cands ]
+    when ("kilo/nvidia/nemotron-3.5-super-vl:free" `elem` gwIds) $
+      error ("Expected kilo alias excluded, got: " ++ show gwIds)
+    when ("openrouter/nvidia/nemotron-3.5-super-vl:free" `elem` gwIds) $
+      error ("Expected openrouter alias excluded via canonical_model_pool, got: " ++ show gwIds)
+    when (not ("openrouter/baidu/ernie-5.5-flash-preview:free" `elem` gwIds)) $
+      error ("Expected ernie-5.5 to remain eligible, got: " ++ show gwIds)

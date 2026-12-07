@@ -8,19 +8,24 @@
 -- Implements serialization and deserialization for OpenAI-compatible
 -- Chat Completions API and SSE streaming deltas per LLM_SUBSTRATE_DESIGN.md.
 module Utai.Wire
-  ( -- * Encoders
-    encodeChatCompletionReq
+  ( -- * Wire Diagnostics
+    WireDiag (..)
+
+    -- * Encoders
+  , encodeChatCompletionReq
   , encodeMessage
   , encodeRole
 
     -- * Decoders
   , decodeChatCompletionResp
+  , decodeChatCompletionWithDiag
   , parseSseStreamChunk
   ) where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
+import Data.List (tails)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -30,12 +35,21 @@ import Kogaki.Wire.Json.Decode (extractObjectFields)
 import Kogaki.Wire.Json.Lexer (JsonToken (..), lexJsonEither)
 import Sarutahiko.Effect.ModelAPI
 
+-- | Raw wire diagnostics extracted from an OpenAI-compatible response payload.
+data WireDiag = WireDiag
+  { wdFinishReason     :: !(Maybe Text)
+  , wdReasoningExcerpt :: !(Maybe Text)
+  , wdReasoningLen     :: !Int
+  , wdToolCalls        :: ![Text]
+  } deriving (Eq, Show)
+
 -- | Canonically encode a 'CompletionReq' to OpenAI-compatible JSON bytes.
 encodeChatCompletionReq :: CompletionReq -> ByteString
 encodeChatCompletionReq req =
   "{"
   <> "\"model\":\"" <> escapeJsonText (reqModel req) <> "\""
   <> ",\"messages\":[" <> BS.intercalate "," (map encodeMessage (reqMessages req)) <> "]"
+  <> (if null (reqTools req) then ",\"tool_choice\":\"none\"" else "")
   <> case optTemperature (reqOptions req) of
        Nothing -> ""
        Just t  -> ",\"temperature\":" <> BSC.pack (show t)
@@ -69,20 +83,39 @@ escapeJsonText = TE.encodeUtf8 . T.concatMap escapeChar
 
 -- | Decode an OpenAI-compatible completion response JSON.
 decodeChatCompletionResp :: ByteString -> Either Text CompletionResp
-decodeChatCompletionResp bs = do
+decodeChatCompletionResp = fmap fst . decodeChatCompletionWithDiag
+
+-- | Decode both 'CompletionResp' and raw wire diagnostics (@finish_reason@,
+-- @reasoning@/@reasoning_content@, and any returned @tool_calls@).
+decodeChatCompletionWithDiag :: ByteString -> Either Text (CompletionResp, WireDiag)
+decodeChatCompletionWithDiag bs = do
   tokens <- lexJsonEither bs
   obj <- extractObjectFields tokens
-  content <- case Map.lookup "choices" obj of
-    Just (TkArrayOpen : TkObjectOpen : rest) -> do
-      choiceObj <- extractObjectFields (TkObjectOpen : rest)
-      case Map.lookup "message" choiceObj of
-        Just msgTokens -> do
-          msgObj <- extractObjectFields msgTokens
-          case Map.lookup "content" msgObj of
-            Just [TkString t] -> Right t
-            _                 -> Right ""
-        _ -> Right ""
-    _ -> Right ""
+  choiceObj <- case Map.lookup "choices" obj of
+    Just (TkArrayOpen : TkObjectOpen : rest) -> extractObjectFields (TkObjectOpen : rest)
+    _ -> Right Map.empty
+  msgObj <- case Map.lookup "message" choiceObj of
+    Just msgTokens -> extractObjectFields msgTokens
+    _              -> Right Map.empty
+
+  let content = case Map.lookup "content" msgObj of
+        Just [TkString t] -> t
+        _                 -> ""
+      rawFinishReason = case Map.lookup "finish_reason" choiceObj of
+        Just [TkString fr] -> Just fr
+        _                  -> Nothing
+      rawReasoning = case Map.lookup "reasoning" msgObj of
+        Just [TkString r] | not (T.null r) -> Just r
+        _ -> case Map.lookup "reasoning_content" msgObj of
+          Just [TkString r] | not (T.null r) -> Just r
+          _ -> Nothing
+      toolCallsNames = case Map.lookup "tool_calls" msgObj of
+        Just tcToks ->
+          let names = [ nm | (TkKey "name" : TkString nm : _) <- tails tcToks ]
+          in if not (null names)
+               then names
+               else ["unparsed_tool_call" | length tcToks > 2]
+        Nothing -> []
 
   -- Extract usage
   usage <- case Map.lookup "usage" obj of
@@ -116,23 +149,23 @@ decodeChatCompletionResp bs = do
         }
     Nothing -> Right mempty
 
-  -- Extract stop reason
-  stopReason <- case Map.lookup "choices" obj of
-    Just (TkArrayOpen : TkObjectOpen : rest) -> do
-      choiceObj <- extractObjectFields (TkObjectOpen : rest)
-      case Map.lookup "finish_reason" choiceObj of
-        Just [TkString "length"]     -> Right StopMaxTokens
-        Just [TkString "tool_calls"] -> Right StopToolUse
-        Just [TkString _]            -> Right StopCompleted
-        _                            -> Right StopCompleted
-    _ -> Right StopCompleted
-
-  Right CompletionResp
-    { respContent    = content
-    , respToolCalls  = []
-    , respStopReason = stopReason
-    , respUsage      = usage
-    }
+  let stopReason = case rawFinishReason of
+        Just "length"     -> StopMaxTokens
+        Just "tool_calls" -> StopToolUse
+        _                 -> StopCompleted
+      diag = WireDiag
+        { wdFinishReason     = rawFinishReason
+        , wdReasoningExcerpt = T.take 300 <$> rawReasoning
+        , wdReasoningLen     = maybe 0 T.length rawReasoning
+        , wdToolCalls        = toolCallsNames
+        }
+      resp = CompletionResp
+        { respContent    = content
+        , respToolCalls  = []
+        , respStopReason = stopReason
+        , respUsage      = usage
+        }
+  Right (resp, diag)
 
 -- | Parse a single SSE stream chunk payload (e.g. data: {...} or [DONE]).
 parseSseStreamChunk :: ByteString -> Either Text (Maybe StreamEvent)

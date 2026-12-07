@@ -18,6 +18,7 @@ module Utai.Client
     callOpenAI
   , callOpenAIWithMeta
   , callOpenAIWithMetaAndTimeout
+  , callOpenAIWithDiagAndTimeout
   , callOpenAIWithTimeout
   , callOpenAIWithFallback
   , callOpenAIWithFallbackMeta
@@ -66,7 +67,7 @@ import Sarutahiko.Effect.ModelAPI
 import Sarutahiko.Effect.Stepper (unfoldStepper)
 import Utai.Capability ()
 import Utai.Types
-import Utai.Wire (decodeChatCompletionResp, encodeChatCompletionReq)
+import Utai.Wire (WireDiag (..), decodeChatCompletionWithDiag, encodeChatCompletionReq)
 
 -- | Call an OpenAI-compatible endpoint with default 60s timeout and 10s connect timeout.
 callOpenAI :: ProviderProfile -> CompletionReq -> IO (Either Text CompletionResp)
@@ -104,6 +105,12 @@ killCurlGroup procH = do
 -- | Call an OpenAI-compatible endpoint with explicit max execution and connect timeouts, capturing headers.
 callOpenAIWithMetaAndTimeout :: Int -> Int -> ProviderProfile -> CompletionReq -> IO (Either Text CompletionResp, RateLimitMeta)
 callOpenAIWithMetaAndTimeout maxSec connectSec profile req = do
+  (eRes, meta) <- callOpenAIWithDiagAndTimeout maxSec connectSec profile req
+  pure (fmap fst eRes, meta)
+
+-- | Call an OpenAI-compatible endpoint capturing both 'CompletionResp', raw 'WireDiag', and rate limit headers.
+callOpenAIWithDiagAndTimeout :: Int -> Int -> ProviderProfile -> CompletionReq -> IO (Either Text (CompletionResp, WireDiag), RateLimitMeta)
+callOpenAIWithDiagAndTimeout maxSec connectSec profile req = do
   tmpDir <- getTemporaryDirectory
   (headerFile, headerHandle) <- openBinaryTempFile tmpDir "utai-headers.txt"
   hClose headerHandle
@@ -165,11 +172,11 @@ callOpenAIWithMetaAndTimeout maxSec connectSec profile req = do
               Just st | st >= 400 ->
                 pure (Left ("HTTP " <> T.pack (show st) <> ": " <> outTxt), meta)
               _ ->
-                case decodeChatCompletionResp outStrict of
+                case decodeChatCompletionWithDiag outStrict of
                   Left parseErr ->
                     pure (Left ("Failed to parse completion JSON (" <> parseErr <> "): " <> outTxt), meta)
-                  Right resp ->
-                    pure (Right resp, meta)
+                  Right (resp, diag) ->
+                    pure (Right (resp, diag), meta)
     ) `finally` do
       removeFile headerFile `catch` (\(_ :: SomeException) -> pure ())
       removeFile reqFile `catch` (\(_ :: SomeException) -> pure ())

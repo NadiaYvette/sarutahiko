@@ -359,6 +359,8 @@ data PromptMode
 utaiDiffInstructions :: Text
 utaiDiffInstructions = T.unlines
   [ ""
+  , "Begin your response immediately with `<<<CREATE` or `<<<EDIT` — do NOT write planning prose or attempt to inspect files."
+  , ""
   , "## Direct-Connexion Output Protocol (Utai)"
   , ""
   , "You are invoked as a direct (stateless) model call: you have NO file-editing"
