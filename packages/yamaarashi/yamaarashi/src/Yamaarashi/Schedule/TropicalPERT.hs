@@ -79,10 +79,10 @@ data Tropical a
   | Tropical !a
   deriving stock (Eq, Ord, Show, Read, Generic)
 
-instance (Ord a, Num a) => Semigroup (Tropical a) where
+instance Ord a => Semigroup (Tropical a) where
   (<>) = (.+.)
 
-instance (Ord a, Num a) => Monoid (Tropical a) where
+instance Ord a => Monoid (Tropical a) where
   mempty = NegInf
 
 -- | Tropical addition (max operation):
